@@ -3931,6 +3931,184 @@ static bool is_debug_build(struct MACH0_(obj_t) *mo) {
 	return false;
 }
 
+static bool stub_relative_slot(ut64 pc, st32 delta, ut64 *slot) {
+	return delta < 0? UT64_SUB (slot, pc, -(st64)delta): UT64_ADD (slot, pc, delta);
+}
+
+// The section stride guarantees six bytes on x86 and twelve on arm64.
+static bool import_stub_slot(ut32 cpu, const ut8 *code, ut32 stride, ut64 pc, R_OUT ut64 *slot) {
+#if R_BIN_MACH064
+	if (cpu == CPU_TYPE_ARM64) {
+		const ut32 first = r_read_le32 (code);
+		const ut32 second = r_read_le32 (code + 4);
+		const ut32 third = r_read_le32 (code + 8);
+		// nop; ldr xN, lit; br xN
+		if (first == 0xd503201f && (second & 0xff000000) == 0x58000000) {
+			const ut32 rt = second & 31;
+			const st32 imm19 = (st32)(second << 8) >> 13;
+			return rt != 31 && third == (0xd61f0000 | (rt << 5))
+				&& stub_relative_slot (pc + 4, imm19 * 4, slot);
+		}
+		const ut32 rd = first & 31;
+		ut64 page;
+		if (rd == 31 || (first & 0x9f000000) != 0x90000000 || !arm64_adrp_page (first, pc, &page)) {
+			return false;
+		}
+		const ut32 offset = (second >> 10) & 0xfff;
+		// adrp xN, page; ldr xN, [xN, #off]; br xN
+		if ((second & 0xffc003ff) == (0xf9400000 | (rd << 5) | rd) && third == (0xd61f0000 | (rd << 5))) {
+			return UT64_ADD (slot, page, offset << 3);
+		}
+		// adrp x17, page; add x17, x17, #off; ldr x16, [x17]; braa x16, x17
+		return stride >= 16 && rd == 17 && (second & 0xffc003ff) == 0x91000231
+			&& third == 0xf9400230 && r_read_le32 (code + 12) == 0xd71f0a11
+			&& UT64_ADD (slot, page, offset);
+	}
+#endif
+	if (code[0] != 0xff || code[1] != 0x25) {
+		return false;
+	}
+	const ut32 operand = r_read_le32 (code + 2);
+	if (cpu == CPU_TYPE_X86_64) {
+		return stub_relative_slot (pc + 6, (st32)operand, slot);
+	}
+	*slot = operand;
+	return true;
+}
+
+static const char *bind_stub_name(const struct MACH0_(obj_t) *mo, const RSkipList *relocs, ut64 addr) {
+	struct reloc_t key = { .addr = addr };
+	const RSkipListNode *node = r_skiplist_find (relocs, &key);
+	const struct reloc_t *reloc = node? node->data: NULL;
+	if (!reloc || !reloc->name) {
+		return NULL;
+	}
+	const char *name = reloc->name;
+	if (*name == '_') {
+		name++;
+	}
+	if (!*name || (!mo->options.load_unnamed && is_unnamed_symbol_name (name))
+			|| (mo->maxsymlen > 0 && strlen (name) > mo->maxsymlen) || strstr (name, "<redacted>")) {
+		return NULL;
+	}
+	return name;
+}
+
+static bool bind_stub_section(const struct MACH0_(section) *sect, ut64 size, ut32 min_stride) {
+	return (sect->flags & SECTION_TYPE) == S_SYMBOL_STUBS && sect->reserved2 >= min_stride
+		&& sect->size >= sect->reserved2 && fits_in (size, sect->offset, sect->size)
+		&& fits_in (UT64_MAX, sect->addr, sect->size);
+}
+
+// Without an nlist, resolve import stubs through the bind at their pointer slot.
+static void parse_bind_stubs(RBinFile *bf, struct MACH0_(obj_t) *mo) {
+	if (mo->nsymtab || mo->big_endian || (!mo->dyld_info && !mo->chained_starts)
+			|| !bf || !bf->bo || bf->bo->bin_obj != mo) {
+		return;
+	}
+	const ut32 cpu = mo->hdr.cputype;
+#if R_BIN_MACH064
+	if (cpu != CPU_TYPE_X86_64 && cpu != CPU_TYPE_ARM64) {
+#else
+	if (cpu != CPU_TYPE_X86) {
+#endif
+		return;
+	}
+	const ut32 limit = mo->limit > 0? mo->limit: UT32_MAX;
+	size_t ordinal = RVecRBinSymbol_length (mo->symbols_vec);
+	if (ordinal >= limit) {
+		return;
+	}
+	const ut32 min_stride = cpu == CPU_TYPE_ARM64? 12: 6;
+	const ut64 file_size = R_MIN (mo->size, UT64_MAX - bf->bo->boffset);
+	ut64 from = UT64_MAX, to = 0;
+	int i, first = mo->nsects, last = -1;
+	for (i = 0; i < mo->nsects; i++) {
+		const struct MACH0_(section) *sect = &mo->sects[i];
+		if (bind_stub_section (sect, file_size, min_stride)) {
+			from = R_MIN (from, sect->addr);
+			to = R_MAX (to, (ut64)sect->addr + sect->size);
+			first = R_MIN (first, i);
+			last = i;
+		}
+	}
+	if (last == -1) {
+		return;
+	}
+	const RSkipList *relocs = MACH0_(load_relocs) (mo);
+	if (!relocs || !r_skiplist_length (relocs)) {
+		return;
+	}
+	SetU *named = set_u_new ();
+	if (!named) {
+		return;
+	}
+	RBinSymbol *sym;
+	R_VEC_FOREACH (mo->symbols_vec, sym) {
+		if (sym->vaddr >= from && sym->vaddr < to) {
+			set_u_add (named, sym->vaddr);
+		}
+	}
+
+	// Overlapping sections cannot account for more bytes than the file.
+	ut64 left = file_size;
+	for (i = first; i <= last && left; i++) {
+		const struct MACH0_(section) *sect = &mo->sects[i];
+		if (i != first && i != last && !bind_stub_section (sect, file_size, min_stride)) {
+			continue;
+		}
+		const ut32 stride = sect->reserved2;
+		const ut64 size = R_MIN (left, sect->size);
+		left -= size;
+		ut8 block[4096];
+		ut64 off, start = 0, end = 0;
+		const ut32 needed = R_MIN (stride, 16);
+		for (off = 0; stride <= size - off; off += stride) {
+			const ut64 pc = sect->addr + off;
+			if (named->count && set_u_contains (named, pc)) {
+				continue;
+			}
+			if (off + needed > end) {
+				const size_t len = R_MIN (sizeof (block), size - off);
+				if (r_buf_read_at (mo->b, sect->offset + off, block, len) != len) {
+					break;
+				}
+				start = off;
+				end = off + len;
+			}
+			ut64 slot = 0;
+			if (!import_stub_slot (cpu, block + (off - start), stride, pc, &slot)) {
+				continue;
+			}
+			const char *name = bind_stub_name (mo, relocs, slot);
+			if (!name) {
+				continue;
+			}
+			sym = RVecRBinSymbol_emplace_back (mo->symbols_vec);
+			if (!sym) {
+				goto done;
+			}
+			sym->name = r_bin_name_new (name);
+			sym->vaddr = pc;
+			sym->paddr = bf->bo->boffset + sect->offset + off;
+			sym->type = R_BIN_TYPE_FUNC_STR;
+			sym->bind = R_BIN_BIND_LOCAL_STR;
+			sym->forwarder = "NONE";
+			sym->is_imported = true;
+			sym->attr.lang = R_BIN_LANG_C;
+			sym->ordinal = ordinal++;
+			if (ordinal >= limit) {
+				goto done;
+			}
+			if (i < last) {
+				set_u_add (named, pc);
+			}
+		}
+	}
+done:
+	set_u_free (named);
+}
+
 const bool MACH0_(load_symbols)(struct MACH0_(obj_t) * mo) {
 	R_RETURN_VAL_IF_FAIL (mo, false);
 	if (mo->symbols_loaded) {
@@ -3962,6 +4140,7 @@ const bool MACH0_(load_symbols)(struct MACH0_(obj_t) * mo) {
 #if R_BIN_MACH064
 	parse_swift_functions (bf, mo, first_unnamed);
 #endif
+	parse_bind_stubs (bf, mo);
 	if (has_strip_marker) {
 		mo->dbg_info |= R_BIN_DBG_STRIPPED;
 	}

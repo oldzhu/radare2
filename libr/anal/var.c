@@ -95,7 +95,8 @@ R_API char *r_anal_var_display(RAnal *anal, RAnalVar *var) {
 		R_LOG_ERROR ("type:%s doesn't exist", var->type);
 		return NULL;
 	}
-	if (!r_str_is_r2safe (fmt)) {
+	// the result is replayed as a pf command, where '=' writes or defines formats
+	if (!r_str_is_r2safe (fmt) || strchr (fmt, '=')) {
 		free (fmt);
 		return NULL;
 	}
@@ -2344,7 +2345,7 @@ R_API void r_anal_extract_vars(RAnal *anal, RAnalFunction *fcn, RAnalOp *op) {
 		extract_arg (anal, fcn, op, bpreg, "+", R_ANAL_VAR_KIND_BPV);
 		extract_arg (anal, fcn, op, bpreg, "-", R_ANAL_VAR_KIND_BPV);
 	}
-	const char *spreg = r_reg_alias_getname (anal->reg, R_REG_ALIAS_SP);
+	const char *spreg = (fcn->stack != INT_MAX)? r_reg_alias_getname (anal->reg, R_REG_ALIAS_SP): NULL;
 	if (spreg) {
 		extract_arg (anal, fcn, op, spreg, "+", R_ANAL_VAR_KIND_SPV);
 	}

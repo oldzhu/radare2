@@ -880,8 +880,14 @@ static bool coff_read_name(RBinPEObj *pe, ut32 index, ut8 *name, size_t capacity
 	return *name != 0;
 }
 
-static ut32 section_file_alignment(const RBinPEObj *pe) {
-	return pe->optional_header? R_MIN (pe->optional_header->FileAlignment, 0x200): 0;
+// Below the target page size the loader maps sections at their raw file offsets.
+static ut32 section_file_alignment(const PE_(image_nt_headers) *headers) {
+	const ut32 page_size = headers->file_header.Machine == PE_IMAGE_FILE_MACHINE_IA64? 0x2000: 0x1000;
+	if (headers->optional_header.SectionAlignment < page_size) {
+		return 0;
+	}
+	// The loader caps raw pointer alignment at one 512-byte sector.
+	return R_MIN (headers->optional_header.FileAlignment, 0x200);
 }
 
 static void parse_symbol_table(RBinPEObj *pe, RVecPEExport *exports) {
@@ -900,44 +906,60 @@ static void parse_symbol_table(RBinPEObj *pe, RVecPEExport *exports) {
 		free (symbols);
 		return;
 	}
-	const ut32 alignment = section_file_alignment (pe);
+	const ut32 alignment = section_file_alignment (pe->nt_headers);
 	ut32 i, ordinal = 0;
 	for (i = 0; i < count; i += 1 + symbols[i].n_numaux) {
 		const struct coff_symbol *sym = &symbols[i];
-		const ut16 secnum = r_read_le16 (&sym->n_scnum);
-		const bool local = sym->n_sclass == COFF_SYM_CLASS_STATIC;
-		// IMAGE_SYM_ABSOLUTE: the value is a constant, not an address
-		const bool absolute = secnum == COFF_SYM_SCNUM_ABS;
-		if (!secnum || (!absolute && secnum > pe->num_sections) || (!local && sym->n_sclass != COFF_SYM_CLASS_EXTERNAL)) {
-			continue;
-		}
-		const PE_(image_section_header) *section = absolute? NULL: &pe->section_header[secnum - 1];
-		if (section && !section->SizeOfRawData && !section->Misc.VirtualSize) {
-			continue;
-		}
-		const bool func = COFF_SYM_GET_DTYPE (r_read_le16 (&sym->n_type)) == COFF_SYM_DTYPE_FUNCTION;
-		if (local && !func && sym->n_numaux) {
-			continue;
-		}
-		char name[PE_NAME_LENGTH + 1];
-		if (r_read_le32 (sym->n_name)) {
-			memcpy (name, sym->n_name, sizeof (sym->n_name));
-			name[sizeof (sym->n_name)] = 0;
-		} else if (!coff_read_name (pe, r_read_le32 (sym->n_name + 4), (ut8 *)name, sizeof (name))) {
-			snprintf (name, sizeof (name), "unk_%u", ordinal);
-		}
-		if (!func && ((local && *name == '.') || R_STR_STARTSWITH_ANY (name, "__imp_", "_imp__"))) {
-			continue;
+		const bool file = sym->n_sclass == COFF_SYM_CLASS_FILE;
+		const bool local = file || sym->n_sclass == COFF_SYM_CLASS_STATIC;
+		const PE_(image_section_header) *section = NULL;
+		const char *src = sym->n_name;
+		size_t len = sizeof (sym->n_name);
+		bool func = false;
+		if (file) {
+			if (!sym->n_numaux || sym->n_numaux >= count - i) {
+				continue;
+			}
+			src = (const char *)(sym + 1);
+			len = R_MIN (sym->n_numaux * sizeof (*sym), PE_NAME_LENGTH);
+		} else {
+			const ut16 secnum = r_read_le16 (&sym->n_scnum);
+			const bool absolute = secnum == COFF_SYM_SCNUM_ABS;
+			if (!secnum || (!absolute && secnum > pe->num_sections) || (!local && sym->n_sclass != COFF_SYM_CLASS_EXTERNAL)) {
+				continue;
+			}
+			section = absolute? NULL: &pe->section_header[secnum - 1];
+			if (section && !section->SizeOfRawData && !section->Misc.VirtualSize) {
+				continue;
+			}
+			func = COFF_SYM_GET_DTYPE (r_read_le16 (&sym->n_type)) == COFF_SYM_DTYPE_FUNCTION;
+			if (local && !func && sym->n_numaux) {
+				continue;
+			}
 		}
 		struct r_bin_pe_export_t *exp = RVecPEExport_emplace_back (exports);
 		if (!exp) {
 			break;
 		}
+		char *name = (char *)exp->name;
+		if (r_read_le32 (src)) {
+			memcpy (name, src, len);
+			name[len] = 0;
+		} else if (!coff_read_name (pe, r_read_le32 (src + 4), exp->name, sizeof (exp->name))) {
+			*name = 0;
+		}
+		if (file? !*name: !func && ((local && *name == '.') || R_STR_STARTSWITH_ANY (name, "__imp_", "_imp__"))) {
+			RVecPEExport_pop_back (exports);
+			continue;
+		}
+		if (!*name) {
+			snprintf (name, sizeof (exp->name), "unk_%u", ordinal);
+		}
 		exp->ordinal = ordinal++;
 		exp->bind = local? R_BIN_BIND_LOCAL_STR: R_BIN_BIND_GLOBAL_STR;
-		if (absolute) {
+		if (!section) {
 			exp->vaddr = exp->paddr = UT64_MAX;
-			exp->type = func? R_BIN_TYPE_FUNC_STR: R_BIN_TYPE_NOTYPE_STR;
+			exp->type = file? R_BIN_TYPE_FILE_STR: func? R_BIN_TYPE_FUNC_STR: R_BIN_TYPE_NOTYPE_STR;
 		} else {
 			const ut32 value = r_read_le32 (&sym->n_value);
 			const ut32 raw = section->PointerToRawData;
@@ -948,7 +970,6 @@ static void parse_symbol_table(RBinPEObj *pe, RVecPEExport *exports) {
 			exp->type = func? R_BIN_TYPE_FUNC_STR: exec? R_BIN_TYPE_UNKNOWN_STR: R_BIN_TYPE_OBJECT_STR;
 		}
 		exp->libname[0] = exp->forwarder[0] = 0;
-		r_str_ncpy ((char *)exp->name, name, sizeof (exp->name));
 	}
 	free (symbols);
 }
@@ -4429,6 +4450,8 @@ static bool PE_(r_bin_pe_load_sections)(RBinPEObj *pe) {
 	if (!RVecPESection_reserve (&pe->sections, pe->num_sections)) {
 		return false;
 	}
+	const ut32 section_alignment = pe->nt_headers->optional_header.SectionAlignment;
+	const ut32 file_alignment = section_file_alignment (pe->nt_headers);
 	int i, j = 0;
 	for (i = 0, j = 0; i < pe->num_sections; i++) {
 		if (!shdr[i].SizeOfRawData && !shdr[i].Misc.VirtualSize) {
@@ -4451,32 +4474,27 @@ static bool PE_(r_bin_pe_load_sections)(RBinPEObj *pe) {
 		section.size = shdr[i].SizeOfRawData;
 		section.vsize = shdr[i].Misc.VirtualSize? shdr[i].Misc.VirtualSize: shdr[i].SizeOfRawData;
 		section.paddr = shdr[i].PointerToRawData;
-		if (pe->optional_header) {
-			ut32 sa = pe->optional_header->SectionAlignment;
-			if (sa) {
-				ut64 diff = section.vsize % sa;
-				if (diff) {
-					section.vsize += sa - diff;
-				}
-				if (section.vaddr % sa) {
-					R_LOG_WARN ("section %s not aligned to SectionAlignment", section.name);
-				}
+		if (section_alignment) {
+			const ut64 diff = section.vsize % section_alignment;
+			if (diff) {
+				section.vsize += section_alignment - diff;
 			}
-			// the loader rounds PointerToRawData down to a 0x200 sector, not to FileAlignment
-			const ut32 fa = section_file_alignment (pe);
-			if (fa) {
-				const ut64 diff = section.paddr % fa;
-				if (diff != 0) {
-					R_LOG_WARN ("section %s not aligned to FileAlignment", section.name);
-					section.paddr -= diff;
-					section.size += diff;
-				}
-				// the loader reads SizeOfRawData rounded up to FileAlignment
-				const ut64 rem = section.size % fa;
-				if (rem && pe->size > 0 && section.paddr < (ut64)pe->size) {
-					const ut64 avail = (ut64)pe->size - section.paddr;
-					section.size = R_MIN (section.size + fa - rem, R_MAX (section.size, avail));
-				}
+			if (section.vaddr % section_alignment) {
+				R_LOG_WARN ("section %s not aligned to SectionAlignment", section.name);
+			}
+		}
+		if (file_alignment) {
+			const ut64 diff = section.paddr % file_alignment;
+			if (diff) {
+				R_LOG_WARN ("section %s not aligned to FileAlignment", section.name);
+				section.paddr -= diff;
+				section.size += diff;
+			}
+			// the loader reads SizeOfRawData rounded up to FileAlignment
+			const ut64 rem = section.size % file_alignment;
+			if (rem && pe->size > 0 && section.paddr < (ut64)pe->size) {
+				const ut64 avail = (ut64)pe->size - section.paddr;
+				section.size = R_MIN (section.size + file_alignment - rem, R_MAX (section.size, avail));
 			}
 		}
 		section.flags = shdr[i].Characteristics;

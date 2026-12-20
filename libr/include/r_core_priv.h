@@ -65,6 +65,22 @@ static inline int r_core_disasm_op_cmp(const RAnalOp *op, const void *value) {
 }
 
 R_IPI R_OWNED char *r_core_anal_golang_apply(RCore *core);
+typedef struct {
+	RCore *core;
+	RNum *num;
+	ut64 at;
+	RAnalOp * R_NULLABLE op;
+} RCoreNumContext;
+
+typedef struct {
+	const char *spec;
+	RPrint printer;
+	RNum num;
+	RCoreNumContext ctx;
+} RCoreFormat;
+// Keep format and op alive while using the returned printer.
+R_IPI R_UNOWNED RPrint *core_format_init(R_OUT RCoreFormat *format, RCore *core, ut64 addr, const char *fmt, RAnalOp * R_NULLABLE op);
+
 // Writes missing_addr only when a partial 6502 instruction fetch fails.
 R_IPI bool r_core_esil_decode_op(RCore *core, RAnalOp *op, ut64 addr, ut64 * R_NULLABLE missing_addr);
 R_IPI bool r_core_esil_step_op(RCore *core, RAnalOp * R_NULLABLE decoded);

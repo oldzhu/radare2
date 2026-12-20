@@ -7466,6 +7466,26 @@ static void ds_capture_op(RDisasmState *ds, RVecDisasmOp *ops, bool assembly) {
 	}
 }
 
+static void ds_print_type_link(RDisasmState *ds, const char *fmt, int size, bool decoded) {
+	const int left = ds_left (ds);
+	const bool valid = decoded && ds->analop.type != R_ANAL_OP_TYPE_ILL && ds->analop.size <= left;
+	RCoreFormat format;
+	RPrint *p = core_format_init (&format, ds->core, ds->at, fmt, valid? &ds->analop: NULL);
+	const char *spec = format.spec;
+	if (!size || (*spec && spec[1]) || *spec == 'p') {
+		const int format_size = r_print_format_sizeof (p, fmt, R_PRINT_MUSTSEE, 0);
+		if (format_size < 0) {
+			return;
+		}
+		size = R_MAX (size, format_size);
+	}
+	if (strpbrk (spec, "zZ*sSuDT")) {
+		const int preview = *spec == 'T'? 10: DS_PTR_STRLEN;
+		size = R_MAX (size, R_MIN (left, preview));
+	}
+	r_print_format (p, ds->at, size <= left? ds_bufat (ds): NULL, size, fmt, R_PRINT_MUSTSEE, NULL, NULL);
+}
+
 /* Disassemble `count` instructions, or bytes if `count_bytes` is enabled
  *
  * pdu_condition_type is only used if pdu_condition is not NULL
@@ -7762,18 +7782,19 @@ toro:
 			continue;
 		}
 		ds_show_comments_right (ds);
-		// TRY adding here
-		const char *link_type = sdb_const_getf (core->anal->sdb_types, NULL,
-			"link.%08" PFMT64x, ds->addr + ds->index);
+		const char *link_type = sdb_const_getf (core->anal->sdb_types, NULL, "link.%08" PFMT64x, ds->at);
 		if (link_type) {
 			char *fmt = r_type_format (core->anal->sdb_types, link_type);
 			if (fmt) {
 				r_cons_printf (core->cons, "(%s)\n", link_type);
-				r_core_callf_at (core, ds->addr + ds->index, "pf %s", fmt);
-				const ut32 type_bitsize = r_anal_type_bitsize (core->anal, link_type);
-				// always round up when calculating byte_size from bit_size of types
-				// could be struct with a bitfield entry
-				inc = (type_bitsize >> 3) + (!!(type_bitsize & 0x7));
+				const ut64 bits = r_anal_type_bitsize (core->anal, link_type);
+				const ut64 size = (bits >> 3) + !!(bits & 7);
+				if (size > ST32_MAX - ds->index) {
+					free (fmt);
+					break;
+				}
+				ds_print_type_link (ds, fmt, size, decoded);
+				inc = R_MAX (1, size);
 				free (fmt);
 				continue;
 			}
@@ -8220,51 +8241,55 @@ static inline bool check_end(int nb_opcodes, int nb_bytes, int i, int j) {
 }
 
 R_API int r_core_print_disasm_instructions_with_buf(RCore *core, ut64 address, ut8 *buf, int nb_bytes, int nb_opcodes) {
-	RDisasmState *ds = NULL;
-	int i, j, ret, len = 0;
-	const ut64 old_offset = core->addr;
-	// bool hasanal = false;
-	const size_t addrbytes = buf ? 1 : core->io->addrbytes;
-	int skip_bytes_flag = 0, skip_bytes_bb = 0;
-
-	if (nb_bytes < 1 && nb_opcodes < 1) {
+	if (nb_bytes < 0 || nb_opcodes < 0 || (!nb_bytes && (buf || !nb_opcodes))) {
 		return 0;
 	}
+	ut8 window[512];
+	const size_t addrbytes = buf? 1: R_MAX (1, core->io->addrbytes);
+	const int arch_size = buf? 0: r_arch_info (core->anal->arch, R_ARCH_INFO_MAXOP_SIZE);
+	// r_arch_info returns 1 when the plugin has no maximum instruction size.
+	const size_t maxop = R_MIN ((arch_size > 1? arch_size: 64) * addrbytes, sizeof (window) / 2);
+	const ut8 *bytes = buf? buf: window;
+	bool refill = !buf;
+	ut64 base = 0, i = 0;
+	int available = buf? nb_bytes: 0;
+	int j, opsize = 0, len = 0;
+	int skip_bytes_flag = 0, skip_bytes_bb = 0;
 
 	r_reg_arena_push (core->anal->reg);
-
-	ds = ds_init (core, false);
+	RDisasmState *ds = ds_init (core, false);
 	ds->count = nb_opcodes;
-	ds->len = nb_opcodes * 8;
-
-	if (!buf) {
-		r_core_seek (core, address, true);
-		buf = core->block;
-	}
-
-	core->addr = address;
-
 	r_cons_break_push (core->cons, NULL, NULL);
-	//build ranges to map addr with bits
-	j = 0;
-	int opsize = 0;
-toro:
-	for (i = 0; check_end (nb_opcodes, nb_bytes, addrbytes * i, j); i += (opsize>0)?opsize: 1, j++) {
+	for (j = 0; !nb_opcodes || j < nb_opcodes; i += R_MAX (1, opsize), j++) {
+		const ut64 delta = addrbytes * i;
+		if (((buf || !nb_opcodes) && delta >= nb_bytes) || i > UT64_MAX - address || r_cons_is_breaked (core->cons)) {
+			break;
+		}
 		ds->at = address + i;
+		// Refill at an instruction boundary so a split instruction is decoded once.
+		if (refill && delta - base + maxop > available) {
+			const ut64 wanted = nb_opcodes? (ut64)(nb_opcodes - j) * maxop: nb_bytes - delta;
+			available = r_io_nread_at (core->io, ds->at, window, R_MIN (sizeof (window), wanted));
+			if (available < 1) {
+				break;
+			}
+			base = delta;
+			refill = available == sizeof (window) && wanted > sizeof (window);
+		}
+		const ut64 offset = delta - base;
+		if (offset >= available) {
+			break;
+		}
 		ds->vat = r_core_pava (core, ds->at);
 		r_core_seek_arch_bits (core, ds->at);
 		r_asm_set_pc (core->rasm, ds->at);
-		if (r_cons_is_breaked (core->cons)) {
-			break;
-		}
 		ds_hint_begin (ds, ds->at);
 		ds->has_description = false;
 		r_anal_op_fini (&ds->analop);
-		const size_t delta = addrbytes * i;
 		r_anal_op_init (&ds->analop);
 		const int oret = r_anal_op (core->anal, &ds->analop, ds->at,
-			buf + delta, nb_bytes - delta, ds->decode_mask);
-		ret = oret;
+			bytes + offset, available - offset, ds->decode_mask);
+		int ret = oret;
 		ds->oplen = ds->analop.size;
 		if (ret > 0) {
 			ret = ds->oplen;
@@ -8299,11 +8324,11 @@ toro:
 			ds->analop.size = ret;
 			ds->asmop.size = ret;
 		}
-		/* fix infinite loop */
-		if (ret < 1) {
-			ret = 1;
+		ret = R_MAX (1, ret);
+		if (ret > ST32_MAX - len) {
+			break;
 		}
-		len += R_MAX (0, ret);
+		len += ret;
 		int codealign = core->anal->config->codealign;
 		bool unaligned = (codealign > 1 && (ds->at % codealign));
 		if (unaligned) {
@@ -8329,14 +8354,8 @@ toro:
 			ds->hint = NULL;
 		}
 	}
-	if (buf == core->block && nb_opcodes > 0 && j < nb_opcodes) {
-		r_core_seek (core, core->addr + i, true);
-		i = 0;
-		goto toro;
-	}
 	r_cons_break_pop (core->cons);
 	ds_free (ds);
-	core->addr = old_offset;
 	r_reg_arena_pop (core->anal->reg);
 
 	return len;
@@ -8401,6 +8420,9 @@ static bool handle_backwards_disasm(RCore *core, int *nb_opcodes, int *nb_bytes)
  * `nb_bytes` bytes; both can be negative.
  * Set to 0 the parameter you don't use */
 R_API int r_core_print_disasm_instructions(RCore *core, int nb_bytes, int nb_opcodes) {
+	if (nb_bytes >= 0 && nb_opcodes >= 0) {
+		return (nb_bytes || nb_opcodes)? r_core_print_disasm_instructions_with_buf (core, core->addr, NULL, nb_bytes, nb_opcodes): -1;
+	}
 	const ut64 ocore_offset = core->addr;
 	int ret = -1;
 	if (handle_backwards_disasm (core, &nb_opcodes, &nb_bytes)) {
