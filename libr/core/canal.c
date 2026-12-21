@@ -3348,6 +3348,15 @@ static int fcn_print_json(RCore *core, RAnalFunction *fcn, bool dorefs, bool det
 	if (name) {
 		pj_ks (pj, "name", name);
 	}
+	if (fcn->module) {
+		pj_ks (pj, "module", fcn->module);
+	}
+	if (fcn->object) {
+		pj_ks (pj, "object", fcn->object);
+	}
+	if (fcn->origin) {
+		pj_ks (pj, "origin", r_anal_function_origin_name (fcn->origin));
+	}
 	if (fcn->pin) {
 		pj_ks (pj, "pin", fcn->pin);
 	}
@@ -3691,6 +3700,22 @@ static int fcn_print_detail(RCore *core, RAnalFunction *fcn) {
 		}
 	}
 	RVecAnalRef_free (refs);
+	if (fcn->origin) {
+		r_cons_printf (cons, "'0x%"PFMT64x"'afio %s\n", fcn->addr, r_anal_function_origin_name (fcn->origin));
+	}
+	if (fcn->module || fcn->object) {
+		const char *fields[] = { fcn->module, fcn->object };
+		size_t i;
+		for (i = 0; i < R_ARRAY_SIZE (fields); i++) {
+			if (fields[i]) {
+				char *encoded = r_base64_encode_dyn ((const ut8 *)fields[i], -1);
+				if (encoded) {
+					r_cons_printf (cons, "'0x%"PFMT64x"'afi%c base64:%s\n", fcn->addr, i? 'c': 'm', encoded);
+					free (encoded);
+				}
+			}
+		}
+	}
 	if (fcn->pin) {
 		r_cons_printf (cons, "'0x%"PFMT64x"'aflp %s\n", fcn->addr, fcn->pin);
 	}
@@ -3849,6 +3874,15 @@ static int fcn_print_legacy(RCore *core, RAnalFunction *fcn, bool dorefs) {
 	r_cons_printf (cons, "\nmidbbins: %.02f", b);
 	double ratbins = b? ((double)a / b): 0;
 	r_cons_printf (cons, "\nratbbins: %.02f", ratbins);
+	if (fcn->module) {
+		r_cons_printf (cons, "\nmodule: %s", fcn->module);
+	}
+	if (fcn->object) {
+		r_cons_printf (cons, "\nobject: %s", fcn->object);
+	}
+	if (fcn->origin) {
+		r_cons_printf (cons, "\norigin: %s", r_anal_function_origin_name (fcn->origin));
+	}
 	r_cons_printf (cons, "\nnoreturn: %s", r_str_bool (fcn->attrs & R_ANAL_FCN_ATTR_NORETURN));
 	r_cons_printf (cons, "\nrecursive: %s", r_str_bool (fcn->attrs & R_ANAL_FCN_ATTR_RECURSIVE));
 	r_cons_printf (cons, "\nin-degree: %d", indegree);
@@ -5465,7 +5499,7 @@ R_API int r_core_anal_search_xrefs(RCore *core, ut64 from, ut64 to, PJ *pj, int 
 	}
 	bool in_fill = true;
 	while (at < to && !r_cons_is_breaked (core->cons)) {
-		int i = 0, ret = bsz;
+		ut64 i = 0;
 		if (!r_itv_contain (region.itv, at)) {
 			if (!r_io_get_region_at (core->io, &region, at)
 				|| !(region.sperm & R_PERM_X)) {
@@ -5496,7 +5530,7 @@ R_API int r_core_anal_search_xrefs(RCore *core, ut64 from, ut64 to, PJ *pj, int 
 			in_fill = false;
 		}
 		(void) r_anal_op (core->anal, &op, at, buf, bsz, opmask);
-		const int scan_end = bsz == left? bsz: bsz - maxopsz;
+		const ut64 scan_end = bsz == left? bsz: bsz - maxopsz;
 		while (i < scan_end && !r_cons_is_breaked (core->cons)) {
 			r_anal_op_fini (&op);
 			// check if meta tells its code
@@ -5508,14 +5542,15 @@ R_API int r_core_anal_search_xrefs(RCore *core, ut64 from, ut64 to, PJ *pj, int 
 					case R_META_TYPE_FORMAT:
 					case R_META_TYPE_DATA:
 					case R_META_TYPE_STRING:
-						i += size;
+						// Metadata may span blocks. Stop at the end of the search range.
+						i += R_MIN (R_MAX (size, 1), left - i);
 						continue;
 					default:
 						break;
 					}
 				}
 			}
-			ret = r_anal_op (core->anal, &op, at + i, buf + i, bsz - i, opmask);
+			int ret = r_anal_op (core->anal, &op, at + i, buf + i, bsz - i, opmask);
 			if (ret < 1) {
 				R_LOG_DEBUG ("aar invalid op 0x%"PFMT64x" %d", at + i, codealign);
 				i += minopsz;
@@ -5618,7 +5653,7 @@ R_API int r_core_anal_search_xrefs(RCore *core, ut64 from, ut64 to, PJ *pj, int 
 			}
 		}
 		r_anal_op_fini (&op);
-		if (i < 1) {
+		if (!i || i >= left) {
 			break;
 		}
 		at += i;

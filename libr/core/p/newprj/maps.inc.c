@@ -6,9 +6,20 @@
 #include <r_util/r_json.h>
 
 #define RPRJ_MOD_MATCH_MIN_SCORE 60
+// modules and maps both come from the project file, bound the pairs scored on open
+#define RPRJ_MOD_MATCH_MAX_PAIRS (1 << 22)
+// longer names are not compared, scoring a pair must stay cheap
+#define RPRJ_MOD_NAME_MAXLEN 4096
+
+typedef struct {
+	ut64 file;
+	ut64 base;
+	ut64 name;
+} RPrjNameKey;
 
 typedef struct {
 	R2ProjectMod *mod;
+	RPrjNameKey key;
 	int id;
 	bool matched;
 } RPrjModSlot;
@@ -72,12 +83,14 @@ static ut32 rprj_checksum(RCore *core, ut64 va, ut64 size) {
 	return csum;
 }
 
-static void rprj_map_add(RPrjCursor *cur, RVecPrjMap *maps, const char *name, const char *file,
-		ut64 pmin, ut64 pmax, ut64 vmin, ut64 vmax, int perm) {
+static void rprj_map_add(RPrjCursor *cur, RVecPrjMap *maps, const char *name, const char *file, ut64 pmin, ut64 pmax, ut64 vmin, ut64 vmax, int perm) {
 	if (vmax < vmin) {
 		return;
 	}
 	RPrjMap *map = RVecPrjMap_emplace_back (maps);
+	if (!map) {
+		return;
+	}
 	map->name = R_STR_ISNOTEMPTY (name)? strdup (name): NULL;
 	map->file = R_STR_ISNOTEMPTY (file)? strdup (file): NULL;
 	map->pmin = pmin;
@@ -290,13 +303,13 @@ static RVecPrjMap *rprj_maps_from_io(RPrjCursor *cur) {
 static RVecPrjMap *rprj_maps_current(RPrjCursor *cur) {
 	RVecPrjMap *maps = rprj_maps_from_debug (cur);
 	if (maps) {
+		const char *plugin_name = R_UNWRAP4 (cur->core->dbg, current, plugin, meta.name);
+		cur->remote_maps = !plugin_name || strcmp (plugin_name, "native");
 		return maps;
 	}
 	maps = rprj_maps_from_iosystem (cur);
-	if (maps) {
-		return maps;
-	}
-	return rprj_maps_from_io (cur);
+	cur->remote_maps = maps != NULL;
+	return maps? maps: rprj_maps_from_io (cur);
 }
 
 static R2ProjectAddr rprj_mod_addr(RPrjCursor *cur, ut64 addr) {
@@ -361,13 +374,18 @@ static void rprj_maps_write(RPrjCursor *cur) {
 	}
 	const RIODesc *desc = cur->core->io->desc;
 	const char *fallback_uri = desc? desc->uri: NULL;
+	ut32 fallback_file = UT32_MAX;
 	ut32 empty_name = UT32_MAX;
 	RPrjMap *map;
 	R_VEC_FOREACH (cur->maps, map) {
-		const char *uri = R_STR_ISNOTEMPTY (map->file)? map->file: fallback_uri;
 		R2ProjectMod *mod = RVecPrjMod_emplace_back (&cur->mods);
 		mod->name = R_STR_ISNOTEMPTY (map->name)? rprj_st_append (cur->st, map->name): UT32_MAX;
-		mod->file = R_STR_ISNOTEMPTY (uri)? rprj_st_append (cur->st, uri): UT32_MAX;
+		const ut32 file = map->file? rprj_st_append (cur->st, map->file): UT32_MAX;
+		const bool use_fallback = cur->remote_maps || !map->file;
+		if (use_fallback && fallback_file == UT32_MAX && R_STR_ISNOTEMPTY (fallback_uri)) {
+			fallback_file = rprj_st_append (cur->st, fallback_uri);
+		}
+		mod->file = use_fallback? fallback_file: file;
 		mod->pmin = map->pmin;
 		mod->pmax = map->pmax;
 		mod->vmin = map->vmin;
@@ -383,9 +401,7 @@ static void rprj_maps_write(RPrjCursor *cur) {
 			}
 			mod->name = empty_name;
 		}
-		if (R_STR_ISEMPTY (map->file)) {
-			mod->file = UT32_MAX;
-		}
+		mod->file = file;
 	}
 }
 
@@ -394,6 +410,16 @@ static void rprj_mods_write(RPrjCursor *cur) {
 	R_VEC_FOREACH (&cur->mods, mod) {
 		rprj_region_write (cur->b, mod, mod->csum);
 	}
+}
+
+// reading a pipe blocks until its writer closes it, which may be r2 itself
+static bool uri_ispipe(const char *uri) {
+#if R2__UNIX__
+	struct stat st;
+	return !strstr (uri, "://") && stat (uri, &st) == 0 && S_ISFIFO (st.st_mode);
+#else
+	return false;
+#endif
 }
 
 // sandboxed projects only restore maps that do not touch the filesystem
@@ -431,6 +457,10 @@ static void rprj_maps_restore(RPrjCursor *cur, ut64 next_entry) {
 		RIOPlugin *plugin = rprj_map_plugin (core->io, uri, cur->sandbox, in_memory);
 		if (!plugin) {
 			R_LOG_WARN ("Skipping project map with disallowed URI handler");
+			continue;
+		}
+		if (uri_ispipe (uri)) {
+			R_LOG_WARN ("Skipping project map backed by a pipe");
 			continue;
 		}
 		const int perm = permissions & R_PERM_RWX;
@@ -491,17 +521,34 @@ static int rprj_mod_size_score(ut64 saved_size, ut64 map_size) {
 	return min >= max - (max / 10)? 10: 0;
 }
 
-static int rprj_mod_name_score(const char *a, const char *b, int exact, int base) {
-	if (R_STR_ISEMPTY (a) || R_STR_ISEMPTY (b)) {
+static ut64 rprj_name_hash(const char *s) {
+	if (R_STR_ISEMPTY (s) || r_str_nlen (s, RPRJ_MOD_NAME_MAXLEN + 1) > RPRJ_MOD_NAME_MAXLEN) {
 		return 0;
 	}
-	if (!strcmp (a, b)) {
-		return exact;
-	}
-	return !strcmp (r_file_basename (a), r_file_basename (b))? base: 0;
+	return r_str_hash64 (s) | 1;
 }
 
-static int rprj_mod_neighbor_score(RPrjCursor *cur, RPrjModSlot *mods, int nmods, RVecPrjMap *maps, int nmaps, int mi, int ci, int dir) {
+static RPrjNameKey rprj_name_key(const char *file, const char *name) {
+	const ut64 fh = rprj_name_hash (file);
+	return (RPrjNameKey) {
+		.file = fh,
+		.base = fh? rprj_name_hash (r_file_basename (file)): 0,
+		.name = rprj_name_hash (name),
+	};
+}
+
+// names are compared by hash, a collision only changes the score of a pair
+static int rprj_mod_name_score(ut64 a, ut64 b, ut64 abase, ut64 bbase, int exact, int base) {
+	if (!a || !b) {
+		return 0;
+	}
+	if (a == b) {
+		return exact;
+	}
+	return (abase && abase == bbase)? base: 0;
+}
+
+static int rprj_mod_neighbor_score(RPrjModSlot *mods, int nmods, RVecPrjMap *maps, const RPrjNameKey *mapkeys, int nmaps, int mi, int ci, int dir) {
 	const int smi = mi + dir;
 	const int cmi = ci + dir;
 	if (smi < 0 || smi >= nmods || cmi < 0 || cmi >= nmaps) {
@@ -515,20 +562,24 @@ static int rprj_mod_neighbor_score(RPrjCursor *cur, RPrjModSlot *mods, int nmods
 	}
 	score += rprj_mod_size_score (rprj_range_size (mod->vmin, mod->vmax),
 		rprj_range_size (map->vmin, map->vmax)) / 2;
-	score += rprj_mod_name_score (rprj_st_get (cur->st, mod->file), map->file, 15, 5);
-	score += rprj_mod_name_score (rprj_st_get (cur->st, mod->name), map->name, 10, 0);
+	const RPrjNameKey *mk = &mods[smi].key;
+	const RPrjNameKey *ck = mapkeys + cmi;
+	score += rprj_mod_name_score (mk->file, ck->file, mk->base, ck->base, 15, 5);
+	score += rprj_mod_name_score (mk->name, ck->name, 0, 0, 10, 0);
 	return score;
 }
 
-static int rprj_mod_match_score(RPrjCursor *cur, RPrjModSlot *mods, int nmods, RVecPrjMap *maps, int nmaps, int mi, int ci) {
+static int rprj_mod_match_score(RPrjModSlot *mods, int nmods, RVecPrjMap *maps, const RPrjNameKey *mapkeys, int nmaps, int mi, int ci) {
 	R2ProjectMod *mod = mods[mi].mod;
 	RPrjMap *map = RVecPrjMap_at (maps, ci);
 	int score = 0;
 	if (mod->csum && mod->csum == map->csum) {
 		score += 100;
 	}
-	score += rprj_mod_name_score (rprj_st_get (cur->st, mod->file), map->file, 40, 15);
-	score += rprj_mod_name_score (rprj_st_get (cur->st, mod->name), map->name, 30, 0);
+	const RPrjNameKey *mk = &mods[mi].key;
+	const RPrjNameKey *ck = mapkeys + ci;
+	score += rprj_mod_name_score (mk->file, ck->file, mk->base, ck->base, 40, 15);
+	score += rprj_mod_name_score (mk->name, ck->name, 0, 0, 30, 0);
 	score += rprj_mod_size_score (rprj_range_size (mod->vmin, mod->vmax),
 		rprj_range_size (map->vmin, map->vmax));
 	if (mod->pmin == map->pmin) {
@@ -537,8 +588,8 @@ static int rprj_mod_match_score(RPrjCursor *cur, RPrjModSlot *mods, int nmods, R
 	if (map->perm >= 0) {
 		score += 5;
 	}
-	score += rprj_mod_neighbor_score (cur, mods, nmods, maps, nmaps, mi, ci, -1);
-	score += rprj_mod_neighbor_score (cur, mods, nmods, maps, nmaps, mi, ci, 1);
+	score += rprj_mod_neighbor_score (mods, nmods, maps, mapkeys, nmaps, mi, ci, -1);
+	score += rprj_mod_neighbor_score (mods, nmods, maps, mapkeys, nmaps, mi, ci, 1);
 	return score;
 }
 
@@ -556,6 +607,7 @@ static RPrjModSlot *rprj_mod_slots(RPrjCursor *cur, int *count) {
 	int i = 0;
 	R_VEC_FOREACH (&cur->mods, mod) {
 		mods[i].mod = mod;
+		mods[i].key = rprj_name_key (rprj_st_get (cur->st, mod->file), rprj_st_get (cur->st, mod->name));
 		mods[i].id = i;
 		i++;
 	}
@@ -563,24 +615,32 @@ static RPrjModSlot *rprj_mod_slots(RPrjCursor *cur, int *count) {
 	return mods;
 }
 
-static RPrjModMatch *rprj_mod_matches(RPrjCursor *cur, RPrjModSlot *mods, int nmods, RVecPrjMap *maps, int nmaps, int *count) {
+static RPrjModMatch *rprj_mod_matches(RPrjModSlot *mods, int nmods, RVecPrjMap *maps, int nmaps, int *count) {
 	*count = 0;
 	if (nmods < 1 || nmaps < 1) {
 		return NULL;
 	}
 	size_t total = 0;
-	if (r_mul_overflow ((size_t)nmods, (size_t)nmaps, &total) || total > ST32_MAX) {
+	if (r_mul_overflow ((size_t)nmods, (size_t)nmaps, &total) || total > RPRJ_MOD_MATCH_MAX_PAIRS) {
+		R_LOG_WARN ("Too many modules and maps to rebase the project (%d x %d)", nmods, nmaps);
 		return NULL;
 	}
+	RPrjNameKey *mapkeys = R_NEWS (RPrjNameKey, nmaps);
 	RPrjModMatch *matches = R_NEWS0 (RPrjModMatch, total);
-	if (!matches) {
+	if (!mapkeys || !matches) {
+		free (mapkeys);
+		free (matches);
 		return NULL;
 	}
 	int i;
+	for (i = 0; i < nmaps; i++) {
+		RPrjMap *map = RVecPrjMap_at (maps, i);
+		mapkeys[i] = rprj_name_key (map->file, map->name);
+	}
 	for (i = 0; i < nmods; i++) {
 		int j;
 		for (j = 0; j < nmaps; j++) {
-			const int score = rprj_mod_match_score (cur, mods, nmods, maps, nmaps, i, j);
+			const int score = rprj_mod_match_score (mods, nmods, maps, mapkeys, nmaps, i, j);
 			if (score < RPRJ_MOD_MATCH_MIN_SCORE) {
 				continue;
 			}
@@ -592,6 +652,7 @@ static RPrjModMatch *rprj_mod_matches(RPrjCursor *cur, RPrjModSlot *mods, int nm
 			(*count)++;
 		}
 	}
+	free (mapkeys);
 	qsort (matches, *count, sizeof (*matches), rprj_match_cmp);
 	return matches;
 }
@@ -617,7 +678,7 @@ static void rprj_mods_rebase(RPrjCursor *cur) {
 		return;
 	}
 	int nmatches = 0;
-	RPrjModMatch *matches = rprj_mod_matches (cur, mods, nmods, maps, nmaps, &nmatches);
+	RPrjModMatch *matches = rprj_mod_matches (mods, nmods, maps, nmaps, &nmatches);
 	int i;
 	for (i = 0; i < nmatches; i++) {
 		RPrjModMatch *match = matches + i;

@@ -14,6 +14,12 @@ typedef struct {
 	void *user;
 } RCoreGraphCapture;
 
+typedef struct r_core_file_open_t {
+	RIODesc *first;
+	RList *pending;
+	struct r_core_file_open_t *prev;
+} RCoreFileOpen;
+
 typedef struct r_core_priv_t {
 #if R2__UNIX__ && !__wasi__
 	bool signals_enabled;
@@ -48,11 +54,14 @@ typedef struct r_core_priv_t {
 	// disasm cache
 	ut64 goaddr;
 	char *section;
-	char *pdc_key;
-	char *pdc_text;
+	HtPP *pdc_cache;
+	int panel_pdc_rows;
 	void (*panels_open)(RCore *core);
 	RCoreGraphCapture *graph_capture; // borrowed while capturing graph output
 	const ut64 *panel_cursor; // borrowed while rendering a panels frame
+	RCoreFileOpen *opening; // nested opens across cmd.open and cmd.load
+	int gadgets_running; // pg is running gadget commands
+	int watchers_running; // cw is running watcher commands
 } RCorePriv;
 
 // Function-scoped map of block addresses to owned RStrBuf values; release with ht_up_free.

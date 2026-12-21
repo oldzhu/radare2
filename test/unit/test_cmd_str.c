@@ -917,14 +917,49 @@ bool test_project_name_script_format(void) {
 	mu_end;
 }
 
+static char *project_map_list(RIO *io, RIODesc *desc, const char *cmd) {
+	return !strcmp (cmd, "dmj")? strdup ("[{\"addr\":4096,\"size\":64,\"file\":\"malloc://128\"}]"): NULL;
+}
+
+static bool test_project_map_uri(void) {
+	RCore *core = r_core_new ();
+	r_config_set_b (core->config, "scr.interactive", false);
+	mu_assert_notnull (r_core_file_open (core, "malloc://64", R_PERM_RW, 0), "open map provider");
+	RIODesc *desc = core->io->desc;
+	RIOPlugin *plugin = desc->plugin;
+	RIOPlugin provider = *plugin;
+	provider.system = project_map_list;
+	desc->plugin = &provider;
+	char *path = r_file_temp ("r2-project-map");
+	int saved = r_core_cmdf (core, "prj save \"%s\"", path);
+	desc->plugin = plugin;
+	char *info = r_core_cmd_strf (core, "prj info \"%s\"", path);
+	int opened = r_core_cmdf (core, "prj open \"%s\"", path);
+	r_file_rm (path);
+	free (path);
+	mu_assert_eq (saved, 0, "save provider maps");
+	mu_assert_notnull (info, "read project metadata");
+	mu_assert_notnull (strstr (info, "malloc://128"), "retain the reported module path for rebasing");
+	free (info);
+	mu_assert_eq (opened, 0, "reopen project");
+	RIOMap *map = r_io_map_get_at (core->io, 4096);
+	mu_assert_notnull (map, "restore map at provider address");
+	desc = r_io_desc_get (core->io, map->fd);
+	mu_assert_notnull (desc, "restore map descriptor");
+	mu_assert_streq (desc->uri, "malloc://64", "reopen the provider URI and ignore the reported module path");
+	r_core_free (core);
+	mu_end;
+}
+
 bool test_binary_project_eval_approval(void) {
 	const char strings[] =
 		"scr.prompt.format\0Project prompt\0"
 		"scr.vprompt.format\0\0"
 		"dbg.profile\0project.rr2\0"
 		"http.upload\0true\0"
+		"asm.cmt.token\0bad\x1btoken\0"
 		"asm.bytes\0false";
-	enum { EVAL_COUNT = 5 };
+	enum { EVAL_COUNT = 6 };
 	ut8 project[8 + 8 + sizeof (strings) + 12 + EVAL_COUNT * 8] = "RPRJ\6";
 	r_write_le32 (project + 8, 8 + sizeof (strings));
 	r_write_le32 (project + 12, 7); // STRS
@@ -945,6 +980,7 @@ bool test_binary_project_eval_approval(void) {
 	r_config_set (core->config, "scr.prompt.format", "Local prompt");
 	r_config_set (core->config, "scr.vprompt.format", "Local visual prompt");
 	r_config_set_b (core->config, "http.upload", false);
+	r_config_set (core->config, "asm.cmt.token", "#");
 	r_config_set_b (core->config, "asm.bytes", true);
 	r_config_set_b (core->config, "scr.interactive", false);
 	mu_assert_eq (r_core_cmd0 (core, load), 0, "load without approval");
@@ -952,6 +988,7 @@ bool test_binary_project_eval_approval(void) {
 	mu_assert_streq (r_config_get (core->config, "scr.vprompt.format"), "Local visual prompt", "keep local visual prompt");
 	mu_assert_streq (r_config_get (core->config, "dbg.profile"), "", "keep local debugger profile");
 	mu_assert_false (r_config_get_b (core->config, "http.upload"), "keep local HTTP settings");
+	mu_assert_streq (r_config_get (core->config, "asm.cmt.token"), "#", "reject ESC in project eval");
 	mu_assert_false (r_config_get_b (core->config, "asm.bytes"), "restore disassembly setting");
 
 	r_config_set_b (core->config, "scr.interactive", true);
@@ -961,6 +998,7 @@ bool test_binary_project_eval_approval(void) {
 	mu_assert_streq (r_config_get (core->config, "scr.vprompt.format"), "", "clear approved visual prompt");
 	mu_assert_streq (r_config_get (core->config, "dbg.profile"), "project.rr2", "restore approved debugger profile");
 	mu_assert_true (r_config_get_b (core->config, "http.upload"), "restore approved HTTP settings");
+	mu_assert_streq (r_config_get (core->config, "asm.cmt.token"), "#", "approval still rejects ESC in project eval");
 	r_core_free (core);
 	r_file_rm (path);
 	free (load);
@@ -1165,6 +1203,7 @@ int all_tests(void) {
 	mu_run_test (test_sandbox_scope_readonly_file);
 	mu_run_test (test_project_save_failure_preserves_state);
 	mu_run_test (test_project_name_script_format);
+	mu_run_test (test_project_map_uri);
 	mu_run_test (test_binary_project_eval_approval);
 	mu_run_test (test_w32_cmd_str_stdin_binary_roundtrip);
 	mu_run_test (test_w32_cmd_str_negative_input_length);

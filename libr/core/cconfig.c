@@ -177,6 +177,17 @@ static bool cb_debug_hitinfo(void *user, void *data) {
 	return true;
 }
 
+static bool cb_zign_origin(void *user, void *data) {
+	RCore *core = (RCore *)user;
+	RConfigNode *node = (RConfigNode *)data;
+	RAnalFcnOrigin origin;
+	if (!r_anal_function_origin_parse (node->value, &origin)) {
+		return false;
+	}
+	core->anal->opt.zign_origin = origin;
+	return true;
+}
+
 static bool cb_anal_flagends(void *user, void *data) {
 	RCore *core = (RCore *)user;
 	RConfigNode *node = (RConfigNode *)data;
@@ -226,9 +237,31 @@ static bool cb_anal_jmptailcall_delta(void *user, void *data) {
 	return true;
 }
 
+// the only limit of walks that recurse once per level on the C stack
+#define ANAL_DEPTH_MAX 1024
+#define ANAL_GRAPH_DEPTH_MAX 2048
+
+static void limit_depth(RCore *core, RConfigNode *node, int max) {
+	ut64 depth = r_num_math (core->num, node->value);
+	if (depth > (ut64)max) {
+		R_LOG_WARN ("%s is limited to %d", node->name, max);
+		depth = max;
+	}
+	// keep the checked number, an expression would be evaluated again on every read
+	node->i_value = depth;
+	free (node->value);
+	node->value = r_str_newf ("%d", (int)depth);
+}
+
+static bool cb_analdepth(void *user, void *data) {
+	limit_depth ((RCore *)user, (RConfigNode *)data, ANAL_DEPTH_MAX);
+	return true;
+}
+
 static bool cb_analgraphdepth(void *user, void *data) {
 	RCore *core = (RCore *)user;
 	RConfigNode *node = (RConfigNode *)data;
+	limit_depth (core, node, ANAL_GRAPH_DEPTH_MAX);
 	core->anal->opt.graph_depth = node->i_value;
 	return true;
 }
@@ -1590,6 +1623,11 @@ static bool cb_timezone(void *user, void *data) {
 static bool cb_codevar(void *user, void *data) {
 	RCore *core = (RCore *)user;
 	RConfigNode *node = (RConfigNode *)data;
+	// pasted into the generated C source as the array name
+	if (*node->value && (!r_name_check (node->value) || strpbrk (node->value, ".:"))) {
+		R_LOG_ERROR ("cfg.codevar must be a C identifier");
+		return false;
+	}
 	free (core->print->codevarname);
 	core->print->codevarname = strdup (node->value);
 	return true;
@@ -4200,9 +4238,9 @@ R_API int r_core_config_init(RCore *core) {
 	SETCB ("anal.chain", "true", &cb_anal_chain, "register direct jump thunks and hint the original call/jump with the final destination");
 	SETCB ("anal.delay", "true", &cb_anal_delay, "enable delay slot analysis if supported by the architecture");
 #if __wasi__
-	SETI ("anal.depth", 32, "max depth of the callee recursion in af and of graph path searches");
+	SETICB ("anal.depth", 32, &cb_analdepth, "max depth of the callee recursion in af and of graph path searches");
 #else
-	SETI ("anal.depth", 128, "max depth of the callee recursion in af and of graph path searches");
+	SETICB ("anal.depth", 128, &cb_analdepth, "max depth of the callee recursion in af and of graph path searches");
 #endif
 	SETICB ("anal.graph_depth", 256, &cb_analgraphdepth, "max depth for path search");
 	SETICB ("anal.sleep", 0, &cb_analsleep, "sleep N usecs every so often during analysis. Avoid 100% CPU usage");
@@ -4643,6 +4681,7 @@ R_API int r_core_config_init(RCore *core) {
 	SETCB ("log.cons", "false", cb_config_log_cons, "Log messages using rcons (handy for monochannel r2pipe)");
 
 	// zign
+	SETCB ("zign.origin", "unk", &cb_zign_origin, "Fallback origin for unlabelled zignature and FLIRT matches (unk, app, lib, sys, rt)");
 	SETS ("zign.prefix", "sign", "default prefix for zignatures matches");
 	SETI ("zign.maxsz", 500, "maximum zignature length");
 	SETI ("zign.minsz", 16, "minimum zignature length for matching");
@@ -5109,9 +5148,9 @@ R_API int r_core_config_init(RCore *core) {
 	SETCB ("scr.html", "false", &cb_scrhtml, "disassembly uses HTML syntax");
 	SETCB ("scr.css", "false", &cb_scrcss, "make scr.html use css instead of hardcoded colors (TODO)");
 	SETCB ("scr.css.prefix", "", &cb_scrcss_prefix, "hardcoded prefix for the css output (see ecc command)");
-	n = NODECB ("scr.nkey", "flag", &cb_scrnkey);
-	SETDESC (n, "select visual seek mode (affects n/N visual commands)");
-	SETOPTIONS (n, "fun", "hit", "flag", NULL);
+	n = NODECB ("scr.nkey", "auto", &cb_scrnkey);
+	SETDESC (n, "n/N auto seeks functions in disassembly and graphs when available, flags otherwise");
+	SETOPTIONS (n, "auto", "fun", "hit", "flag", NULL);
 	SET_SENSITIVE_CB ("scr.pager", "", &cb_pager, "system program (or '..') to use when output exceeds screen boundaries");
 	SETI ("scr.scrollbar", 0, "show flagzone (fz) scrollbar in visual mode (0=no,1=right,2=top,3=bottom)");
 	SETB ("scr.randpal", "false", "random color palete or just get the next one from 'eco'");
@@ -5247,7 +5286,7 @@ R_API int r_core_config_init(RCore *core) {
 #endif
 	/* rap */
 	SETB ("rap.loop", "true", "run rap as a forever-listening daemon (=:9090)");
-	SETB ("rap.reverse", "true", "allow remote RAP servers to run commands in this r2 instance");
+	SETB ("rap.reverse", "false", "allow remote RAP servers to run commands in this r2 instance");
 
 	/* nkeys */
 	SET_SENSITIVE ("key.s", "", "override step into action");

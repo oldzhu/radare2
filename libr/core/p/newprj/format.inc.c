@@ -19,6 +19,7 @@ static const char *rprj_entry_type_tostring(int a) {
 	case RPRJ_EVAL: return "Evals";
 	case RPRJ_XREF: return "Xrefs";
 	case RPRJ_FUNC: return "Functions";
+	case RPRJ_OWNERS: return "Owners";
 	case RPRJ_VART: return "VarTypes";
 	case RPRJ_BRKP: return "Breakpoints";
 	case RPRJ_SIGS: return "Signals";
@@ -289,7 +290,12 @@ static bool rprj_function_attr_read(RBuffer *b, R2ProjectFunctionAttr *attr) {
 	attr->cc = r_read_le32 (buf);
 	attr->type = r_read_le32 (buf + 4);
 	attr->bits = r_read_le32 (buf + 8);
-	attr->attrs = r_read_le32 (buf + 12);
+	const ut32 packed = r_read_le32 (buf + 12);
+	attr->attrs = packed & 0x0fffffff;
+	attr->origin = packed >> 28;
+	if (attr->origin > R_ANAL_FCN_ORIGIN_RT) {
+		attr->origin = R_ANAL_FCN_ORIGIN_UNKNOWN;
+	}
 	attr->stack = r_read_le64 (buf + 16);
 	return true;
 }

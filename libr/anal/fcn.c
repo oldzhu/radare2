@@ -1219,16 +1219,21 @@ static bool chain_resolve(FcnWalk *w, RAnalOp *op, int code_perm, bool need_entr
 	RAnal *anal = w->anal;
 	ChainHop hops[MAX_CHAIN_HOPS];
 	int count;
-	const ut64 dst = chain_target (anal, op->jump, code_perm, hops, &count);
-	if (dst == UT64_MAX) {
-		return false;
-	}
-	if (need_entry && !r_anal_get_function_at (anal, dst) && !tailcall_name (anal, dst)) {
+	const int bits = anal->config->bits;
+	ut64 dst = chain_target (anal, op->jump, code_perm, hops, &count);
+	if (dst != UT64_MAX && need_entry && !r_anal_get_function_at (anal, dst) && !tailcall_name (anal, dst)) {
 		ut8 buf[32];
 		const int bytes_read = anal->iob.read_at (anal->iob.io, dst, buf, sizeof (buf));
 		if (bytes_read < 1 || !r_anal_is_prelude (anal, dst, buf, bytes_read)) {
-			return false;
+			dst = UT64_MAX;
 		}
+	}
+	// Probing the target can apply a Thumb hint even when there is no chain.
+	if (anal->config->bits != bits && anal->coreb.setArchBits) {
+		anal->coreb.setArchBits (anal->coreb.core, NULL, bits);
+	}
+	if (dst == UT64_MAX) {
+		return false;
 	}
 	RAnalHint *hint = r_anal_hint_get (anal, op->addr);
 	const bool user_jump = hint && hint->jump != UT64_MAX;
@@ -4108,6 +4113,24 @@ static const RAnalFcnAttrInfo fcn_attrs[] = {
 	{ R_ANAL_FCN_ATTR_RECURSIVE, 'R', "recursive", "the function calls itself directly (computed)" },
 	{ R_ANAL_FCN_ATTR_METHOD, 'M', "method", "the calling convention defines a receiver/self role (computed)" },
 };
+
+static const char *const origin_names[] = { "unk", "app", "lib", "sys", "rt" };
+
+R_API const char *r_anal_function_origin_name(RAnalFcnOrigin origin) {
+	return (ut32)origin < R_ARRAY_SIZE (origin_names)? origin_names[origin]: origin_names[0];
+}
+
+R_API bool r_anal_function_origin_parse(const char *name, RAnalFcnOrigin *origin) {
+	R_RETURN_VAL_IF_FAIL (name && origin, false);
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (origin_names); i++) {
+		if (!strcmp (name, origin_names[i])) {
+			*origin = (RAnalFcnOrigin)i;
+			return true;
+		}
+	}
+	return false;
+}
 
 R_API const RAnalFcnAttrInfo *r_anal_function_attr_info(size_t idx) {
 	return idx < R_ARRAY_SIZE (fcn_attrs)? &fcn_attrs[idx]: NULL;

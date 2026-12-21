@@ -6,6 +6,8 @@
 #include <r_core_priv.h>
 #include <r_vec.h>
 #include <r_util/r_json.h>
+#include "../util/cmd_priv.h"
+#include "../util/str_priv.h"
 #if R2__UNIX__
 #include <sys/utsname.h>
 #ifndef __wasi__
@@ -69,6 +71,19 @@ static int cmd_iosys(void *data, const char *input);
 static void print_owned(RCore *core, R_OWNED char *s) {
 	r_cons_print (core->cons, r_str_get (s));
 	free (s);
+}
+
+static void print_list(RCore *core, RStrBuf *text, PJ *pj) {
+	if (pj) {
+		pj_end (pj);
+		pj_raw (pj, "\n");
+	}
+	RStrBuf *sb = pj? &pj->sb: text;
+	if (sb->len) {
+		r_cons_write (core->cons, r_strbuf_get (sb), sb->len);
+	}
+	pj_free (pj);
+	r_strbuf_fini (text);
 }
 
 // hints are plain text, never run them as commands
@@ -2069,7 +2084,7 @@ static void load_table_csv(RCore *core, RTable *t, RList *lines) {
 					r_strbuf_append (b , " ");
 					r_strbuf_append (b, word);
 				}
-				r_core_cmd0 (core, r_strbuf_get (b));
+				r_core_call (core, r_strbuf_get (b));
 				r_strbuf_free (args);
 				r_strbuf_free (b);
 				}
@@ -2081,7 +2096,7 @@ static void load_table_csv(RCore *core, RTable *t, RList *lines) {
 					r_strbuf_append (b, " ");
 					r_strbuf_append (b, word);
 				}
-				r_core_cmd0 (core, r_strbuf_get (b));
+				r_core_call (core, r_strbuf_get (b));
 				r_strbuf_free (b);
 				}
 				break;
@@ -2436,7 +2451,7 @@ static int cmd_interpret(void *data, const char *input) {
 				RCmdAliasVal *v = r_cmd_alias_get (core->rcmd, script_file + 1);
 				if (v) {
 					char *cmd_text = r_cmd_alias_val_strdup (v);
-					r_core_cmd0 (core, cmd_text);
+					r_core_cmd_lines (core, cmd_text);
 					free (cmd_text);
 				} else {
 					R_LOG_ERROR ("No such alias \"$%s\"", script_file+1);
@@ -4544,6 +4559,22 @@ static bool tmpseek_pid(RCore *core, char *ptr, int *old_pid, int *old_tid, bool
 	return true;
 }
 
+static bool grep_help_requested(const char *cmd, const char *quotestr) {
+	const char *p = cmd;
+	while ((p = r_str_firstbut (p, '~', quotestr))) {
+		if (p == cmd || p[-1] != '\\') {
+			if (p == cmd && p[1] == '?') {
+				return true;
+			}
+			if (!strcmp (p, "~??")) {
+				return true;
+			}
+		}
+		p++;
+	}
+	return false;
+}
+
 static bool cmd_subst_parse_dot_grep(const char *cmd) {
 	R_RETURN_VAL_IF_FAIL (cmd, false);
 	if (*cmd != '.') {
@@ -5289,27 +5320,10 @@ next2:
 	}
 escape_backtick:
 	// TODO must honor " and `
-	if (*cmd != '"' && *cmd) {
-		const char *s = strstr (cmd, "~?");
-		if (R_UNLIKELY (s)) {
-			bool showHelp = false;
-			if (cmd == s) {
-				// ~?
-				// ~??
-				showHelp = true;
-			} else {
-				// pd~?
-				// pd~??
-				if (!strcmp (s, "~??")) {
-					showHelp = true;
-				}
-			}
-			if (showHelp) {
-				r_cons_grep_help (cons);
-				r_list_free (tmpenvs);
-				return true;
-			}
-		}
+	if (*cmd != '"' && *cmd && grep_help_requested (cmd, quotestr)) {
+		r_cons_grep_help (cons);
+		r_list_free (tmpenvs);
+		return true;
 	}
 	if (*cmd != '.' || cmd_subst_parse_dot_grep (cmd)) {
 		grep = r_cons_grep_strip (cmd, quotestr);
@@ -6850,7 +6864,7 @@ static int core_cmd_context(RCore *core, RCmdContext *parent, const char *cstr, 
 		log = false;
 	}
 	if (R_STR_ISNOTEMPTY (core->cmdfilter)) {
-		const char invalid_chars[] = ";|>`@";
+		const char invalid_chars[] = ";|>`@&";
 		size_t i;
 		for (i = 0; invalid_chars[i]; i++) {
 			if (strchr (cstr, invalid_chars[i])) {

@@ -27,6 +27,7 @@ enum {
 	RPRJ_TLNK,
 	RPRJ_FMT,
 	RPRJ_GLOB,
+	RPRJ_OWNERS,
 	RPRJ_MAGIC = 0x4a525052,
 };
 
@@ -40,12 +41,15 @@ enum {
 #define RPRJ_ADDR_SIZE 12
 #define RPRJ_XREF_SIZE (RPRJ_ADDR_SIZE * 2 + 4)
 #define RPRJ_FLAG_SIZE (4 + 4 + 8 + 4 + 1)
+#define RPRJ_OWNER_SIZE 12 // function ordinal and two string offsets
 #define RPRJ_FUNCTION_SIZE (4 + RPRJ_ADDR_SIZE + 4 + 4 + 4)
 #define RPRJ_FUNCTION_ATTR_SIZE (4 + 4 + 4 + 4 + 8)
 #define RPRJ_COLOR_SIZE 9
 #define RPRJ_BLOCK_SIZE (RPRJ_ADDR_SIZE + 8 + RPRJ_ADDR_SIZE + RPRJ_ADDR_SIZE + 4)
 #define RPRJ_VAR_SIZE 16
 #define RPRJ_BREAKPOINT_SIZE (RPRJ_ADDR_SIZE + 40)
+// a software breakpoint keeps the bytes it replaces, which is one trap instruction
+#define RPRJ_BREAKPOINT_SW_MAXSIZE 64
 #define RPRJ_SIGNAL_SIZE 8
 #define RPRJ_SDB_ADDR_SIZE (8 + RPRJ_ADDR_SIZE)
 
@@ -194,6 +198,7 @@ typedef struct {
 	ut32 type;
 	ut32 bits;
 	ut32 attrs;
+	ut8 origin; // stored in bits 28..31 of the project attributes word
 	ut64 stack;
 } R2ProjectFunctionAttr;
 
@@ -223,6 +228,7 @@ typedef struct {
 	RStrBuf *out;
 	RVecPrjMod mods;
 	RVecPrjMap *maps;
+	bool remote_maps; // Peer file names identify modules but cannot be reopened locally.
 	bool run_cmds;
 	bool sandbox;
 } RPrjCursor;

@@ -222,6 +222,9 @@ tl int = 0x8
 w test @ 0x10
 tl char * = 0x10
 tll
+tls 0x18
+tls 0x10
+tll~0x00000008
 EOF
 EXPECT=<<EOF
 (int)
@@ -230,6 +233,9 @@ EXPECT=<<EOF
 0x00000008 = 0x00000000
 (char *)
 0x00000010 = "test"
+(char *)
+0x00000010 = "test"
+0x00000008 = 0x00000000
 EOF
 RUN
 
@@ -297,8 +303,8 @@ avg. @ 0x20
 EOF
 EXPECT=<<EOF
 {"types":[{"0x00000020":"int"},{"0x00000030":"uint16_t[2]"}]}
-tl int = 0x00000020
-tl uint16_t[2] = 0x00000030
+'tl int = 0x00000020
+'tl uint16_t[2] = 0x00000030
 (int)
 0x00000020 = 0x00000000
 {"types":[{"0x00000030":"uint16_t[2]"}]}
@@ -333,7 +339,7 @@ EOF
 EXPECT=<<EOF
 | ; var struct JNINativeInterface @ sp+0x12c
 | 0x00000f74      4b93           str r3, [JNINativeInterface]
-| 0x00000f76      039b           ldr r3, [var_134h]                    ; JNINativeInterface.reserved0
+| 0x00000f76      039b           ldr r3, [NULL]                        ; JNINativeInterface.reserved0
 | 0x00000f7e      d358           ldr r3, [r2, r3]                      ; JNINativeInterface.GetStringUTFChars
 | 0x00000f82      019a           ldr r2, [var_13ch]                    ; JNINativeInterface.reserved0
 | 0x0000100e      d358           ldr r3, [r2, r3]                      ; JNINativeInterface.GetStringLength
@@ -341,11 +347,40 @@ EXPECT=<<EOF
 | 0x00001066      d258           ldr r2, [r2, r3]                      ; JNINativeInterface.NewStringUTF
 | 0x00001078      439a           ldr r2, [var_34h]                     ; JNINativeInterface.reserved0
 | 0x00001114      d258           ldr r2, [r2, r3]                      ; JNINativeInterface.NewStringUTF
-| 0x00001128      1a68           ldr r2, [r3]                          ; JNINativeInterface.reserved0
 | 0x0000112e      d258           ldr r2, [r2, r3]                      ; JNINativeInterface.NewStringUTF
 | 0x00001144      4b9a           ldr r2, [JNINativeInterface]          ; JNINativeInterface.reserved0
 | 0x00001148      9a42           cmp r2, r3                            ; JNINativeInterface.reserved0
-14
+13
+EOF
+RUN
+
+NAME=arm/thumb interworking calls keep the loaded types
+FILE=malloc://32
+ARGS=-a arm -b 32
+CMDS=<<EOF
+wx 020000fa020000eb000000fa1eff2fe1704700bf1eff2fe1
+'td struct foo {int a;};
+af
+afl
+tsc foo
+e asm.bits=16
+tsc foo
+tk~void *.size
+e asm.bits=32
+tk~void *.size
+EOF
+EXPECT=<<EOF
+0x00000000    1     16 fcn.00000000
+0x00000010    1      2 fcn.00000010
+0x00000014    1      4 fcn.00000014
+struct foo {
+  int a;
+};
+struct foo {
+  int a;
+};
+type.void *.size=32
+type.void *.size=32
 EOF
 RUN
 
@@ -682,11 +717,44 @@ NAME=t*
 FILE=malloc://512
 CMDS=<<EOF
 t-*
+t*
+tk zeta=type
 tk a=b
+tk alpha=type
+t
 t*
 EOF
 EXPECT=<<EOF
+alpha
+zeta
 'tk a=b
+'tk alpha=type
+'tk zeta=type
+EOF
+RUN
+
+NAME=Function types use the same order in C and JSON
+FILE=malloc://512
+CMDS=<<EOF
+t-*
+tfc
+tfj
+td int test(int x, char c)
+td void abc(int a)
+tfc
+tfc test
+tfcj~{types[0].name}
+tfj~{types[1].name}
+tfcj abc~{name}
+EOF
+EXPECT=<<EOF
+{"types":[]}
+void abc (int a);
+int test (int x, char c);
+int test (int x, char c);
+abc
+test
+abc
 EOF
 RUN
 
@@ -867,11 +935,11 @@ afv~arg
 EOF
 EXPECT=<<EOF
 int main (int argc, char **argv, char **envp);
-tn main
-afc amd64
-afvr rdi argc int
-afvr rsi argv char **
-afvr rdx envp char **
+'tn main
+'afc amd64
+'afvr rdi argc int
+'afvr rsi argv char **
+'afvr rdx envp char **
 
 original
 arg int argc @ rdi
@@ -5832,7 +5900,7 @@ RUN
 
 NAME=struct size follows the target word size
 FILE=malloc://512
-ARGS=-b 16
+ARGS=-a x86 -b 16
 CMDS=<<EOF
 'td struct VB { void *a; void *b; };
 tss char *
@@ -5841,6 +5909,35 @@ EOF
 EXPECT=<<EOF
 2
 4
+EOF
+RUN
+
+NAME=Thumb and ARM share the same pointer layout
+FILE=malloc://32
+ARGS=-a arm -b 16
+CMDS=<<EOF
+'td struct Pair { void *a; void *b; };
+tss char *
+tss void *[3]
+tk struct.Pair.b
+tss struct Pair
+tsc Pair
+e asm.bits=32
+tss struct Pair
+e asm.bits=64
+tk~void *.size
+EOF
+EXPECT=<<EOF
+4
+12
+void *,4,0
+8
+struct Pair {
+  void *a;
+  void *b;
+};
+8
+type.void *.size=64
 EOF
 RUN
 

@@ -4,6 +4,7 @@
 #include <r_anal_priv.h>
 #include <config.h>
 #include "../config.h"
+#include "../util/cmd_priv.h"
 
 R_LIB_VERSION(r_anal);
 
@@ -185,7 +186,7 @@ static bool anal_esil_set_bits(void *user, int bits) {
 		anal->coreb.setArchBits (anal->coreb.core, NULL, bits);
 		return true;
 	}
-	return r_anal_set_triplet (anal, NULL, NULL, bits);
+	return r_anal_set_bits (anal, bits);
 }
 
 // every key write to the convention db lands here, whichever caller made it
@@ -415,40 +416,40 @@ R_DEPRECATE R_API bool r_anal_set_reg_profile(RAnal *anal, const char *p) {
 }
 
 R_API bool r_anal_set_triplet(RAnal *anal, const char * R_NULLABLE os, const char * R_NULLABLE arch, int bits) {
-	R_RETURN_VAL_IF_FAIL (anal, false);
+	R_RETURN_VAL_IF_FAIL (anal && anal->config, false);
 	if (R_STR_ISEMPTY (os)) {
 		os = R_SYS_OS;
 	}
 	if (R_STR_ISEMPTY (arch)) {
-		arch = anal->config? anal->config->arch: R_SYS_ARCH;
+		arch = anal->config->arch;
 	}
 	if (bits < 1) {
 		bits = anal->config->bits;
 	}
-	if (anal->config && (!anal->config->os || strcmp (anal->config->os, os))) {
+	const bool os_changed = !anal->config->os || strcmp (anal->config->os, os);
+	if (os_changed) {
+		char *copy = strdup (os);
+		if (!copy) {
+			return false;
+		}
 		free (anal->config->os);
-		anal->config->os = strdup (os);
+		anal->config->os = copy;
+		R_ANAL_PRIV (anal)->types_dirty = true;
 	}
 	if (bits != anal->config->bits) {
-		r_anal_set_bits (anal, bits);
+		return r_anal_set_bits (anal, bits);
+	}
+	if (os_changed) {
+		// os-dependent register aliases (e.g. arm64 =SN) must follow
+		r_anal_set_reg_profile (anal, NULL);
+		r_anal_types_prepare (anal);
 	}
 	return true;
 }
 
 R_API bool r_anal_set_os(RAnal *anal, const char *os) {
 	R_RETURN_VAL_IF_FAIL (anal && os, false);
-	const char *old_os = anal->config? anal->config->os: NULL;
-	const bool changed = !old_os || strcmp (old_os, os);
-	if (changed) {
-		R_ANAL_PRIV (anal)->types_dirty = true;
-	}
-	const bool res = r_anal_set_triplet (anal, os, NULL, -1);
-	if (res && changed) {
-		// os-dependent register aliases (e.g. arm64 =SN) must follow
-		r_anal_set_reg_profile (anal, NULL);
-		r_anal_types_prepare (anal);
-	}
-	return res;
+	return r_anal_set_triplet (anal, os, NULL, -1);
 }
 
 R_API bool r_anal_set_bits(RAnal *anal, int bits) {
@@ -457,8 +458,8 @@ R_API bool r_anal_set_bits(RAnal *anal, int bits) {
 	r_arch_config_set_bits (anal->config, bits);
 	r_arch_set_bits (anal->arch, bits);
 	if (bits != obits) {
-		R_ANAL_PRIV (anal)->types_dirty = true;
 		r_anal_set_reg_profile (anal, NULL);
+		// loads only when the new bits select other type databases (arm/thumb do not)
 		r_anal_types_prepare (anal);
 	}
 	return true;
@@ -568,12 +569,12 @@ static bool __nonreturn_print_commands(void *p, const char *k, const char *v) {
 	if (!strcmp (v, "func")) {
 		char *query = r_str_newf ("func.%s.noreturn", k);
 		if (sdb_bool_get (ctx->anal->sdb_types, query, NULL)) {
-			r_strbuf_appendf (ctx->sb, "tnn %s\n", k);
+			append_cmdf (ctx->sb, "tnn %s", k);
 		}
 		free (query);
 	}
 	if (r_str_startswith (k, "addr.")) {
-		r_strbuf_appendf (ctx->sb, "tna 0x%s %s\n", k + 5, v);
+		append_cmdf (ctx->sb, "tna 0x%s %s", k + 5, v);
 	}
 	return true;
 }

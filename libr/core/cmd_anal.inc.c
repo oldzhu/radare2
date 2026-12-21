@@ -197,6 +197,7 @@ static RCoreHelpMessage help_msg_aa = {
 	"aai", "[j]", "show info of all analysis parameters",
 	"aaj", " ", "analyze all jumps",
 	"aan", "[?][fgr]", "autoname functions (golang, noreturn propagation)",
+	"aaO", "", "recover declaring modules and objects from function symbols",
 	"aao", "", "analyze all objc references",
 	"aap", "", "find and analyze function preludes",
 	"aar", "[?] [len]", "analyze len bytes of instructions for references",
@@ -763,6 +764,9 @@ static RCoreHelpMessage help_msg_afi = {
 	"afi", "", "show information of the function",
 	"afi", "[.j*]", "function, variables and arguments",
 	"afiJ", " [addr|name]", "one detailed function as a JSON object (or null)",
+	"afim", "[-| [base64:]module]", "show, clear or set declaring module (clears object on change)",
+	"afic", "[-| [base64:]object]", "show, clear or set declaring class or object",
+	"afio", " [unk|app|lib|sys|rt]", "show or set function origin (unknown, application, library, system, runtime)",
 	"afia", "[?jq+-=] [attr]", "show/set function attributes (noreturn, inline, thunk, library, ...)",
 	"afii", "[?][-][import]", "show/add/delete imports used in function (see aii)",
 	"afil", "", "verbose function info",
@@ -810,6 +814,7 @@ static RCoreHelpMessage help_msg_afl = {
 	"afllj", "", "list functions in verbose mode (alias to aflj)",
 	"aflm", "[?]", "list functions in makefile style (af@@=`aflm~0x`)",
 	"afln", "[?]", "list all function names",
+	"aflo", " [unk|app|lib|sys|rt]", "list function origins, optionally filter by origin",
 	"aflp", "[?-*j] [emoji]", "pin current function (set/unset/list pinned functions)",
 	"aflq", "", "list functions in quiet mode",
 	"aflqj", "", "list functions in json quiet mode",
@@ -5317,10 +5322,10 @@ R_API char *fcnshowr(RAnalFunction *function) {
 
 	const bool no_return = r_anal_noreturn_at_addr (a, function->addr);
 	if (no_return) {
-		r_strbuf_appendf (sb, "tn %s\n", function->name);
+		append_cmdf (sb, "tn %s", function->name);
 	}
 	if (function->callconv) {
-		r_strbuf_appendf (sb, "afc %s\n", function->callconv);
+		append_cmdf (sb, "afc %s", function->callconv);
 	}
 	int i;
 	for (i = 0; i < argc; i++) {
@@ -5333,7 +5338,7 @@ R_API char *fcnshowr(RAnalFunction *function) {
 			const char *loc = signature_arg_location (function, argname, i, argc, recovered);
 			RRegItem *reg = loc && *loc != '^'? r_reg_get (a->reg, loc, -1): NULL;
 			if (reg) {
-				r_strbuf_appendf (sb, "afvr %s %s %s\n", reg->name, argname, type);
+				append_cmdf (sb, "afvr %s %s %s", reg->name, argname, type);
 				r_unref (reg);
 			}
 		}
@@ -6819,6 +6824,57 @@ static int cmd_af(RCore *core, const char *input) {
 				r_cons_cmd_help (core->cons, help_msg_afi);
 			}
 			break;
+		case 'm': // "afim"
+		case 'c': // "afic"
+		case 'o': { // "afio"
+			const bool owner = input[2] != 'o';
+			const bool clear = owner && !strcmp (input + 3, "-");
+			if (!clear && input[3] && input[3] != ' ') {
+				r_cons_cmd_help_match (core->cons, help_msg_afi, input[2] == 'm'? "afim": input[2] == 'c'? "afic": "afio", 0, false);
+				break;
+			}
+			RAnalFunction *fcn = r_anal_get_fcn_in (core->anal, core->addr, R_ANAL_FCN_TYPE_NULL);
+			if (!fcn) {
+				R_LOG_ERROR ("No function at 0x%08"PFMT64x, core->addr);
+				break;
+			}
+			const char *name = r_str_trim_head_ro (input + 3);
+			if (owner) {
+				const bool module = input[2] == 'm';
+				const char *current = module? fcn->module: fcn->object;
+				if (!*name) {
+					if (current) {
+						r_cons_println (core->cons, current);
+					}
+				} else {
+					char *decoded = NULL;
+					if (r_str_startswith (name, "base64:")) {
+						decoded = (char *)r_base64_decode_dyn (name + 7, -1, NULL, false);
+						if (R_STR_ISEMPTY (decoded)) {
+							free (decoded);
+							R_LOG_ERROR ("Invalid encoded owner");
+							break;
+						}
+						name = decoded;
+					}
+					if (clear || !current || strcmp (current, name)) {
+						const char *value = clear? NULL: name;
+						r_anal_function_set_owner (fcn, module? value: fcn->module, module? NULL: value);
+					}
+					free (decoded);
+				}
+				break;
+			}
+			RAnalFcnOrigin origin;
+			if (!*name) {
+				r_cons_println (core->cons, r_anal_function_origin_name (fcn->origin));
+			} else if (r_anal_function_origin_parse (name, &origin)) {
+				fcn->origin = origin;
+			} else {
+				r_cons_cmd_help_match (core->cons, help_msg_afi, "afio", 0, false);
+			}
+			break;
+		}
 		case 'a': // "afia"
 			cmd_afia (core, input);
 			break;
@@ -7052,6 +7108,22 @@ static int cmd_af(RCore *core, const char *input) {
 		case 'c': // "aflc"
 			r_cons_printf (core->cons, "%d\n", r_list_length (core->anal->fcns));
 			break;
+		case 'o': { // "aflo"
+			const char *filter = r_str_trim_head_ro (input + 3);
+			RAnalFcnOrigin origin = R_ANAL_FCN_ORIGIN_UNKNOWN;
+			if (*filter && !r_anal_function_origin_parse (filter, &origin)) {
+				r_cons_cmd_help_match (core->cons, help_msg_afl, "aflo", 0, false);
+				break;
+			}
+			RAnalFunction *fcn;
+			RListIter *iter;
+			r_list_foreach (core->anal->fcns, iter, fcn) {
+				if (!*filter || origin == fcn->origin) {
+					r_cons_printf (core->cons, "0x%08"PFMT64x" %s %s\n", fcn->addr, r_anal_function_origin_name (fcn->origin), fcn->name);
+				}
+			}
+			break;
+		}
 		case 'p': // "aflp"
 			cmd_aflp (core, input + 3);
 			break;
@@ -7236,8 +7308,7 @@ static int cmd_af(RCore *core, const char *input) {
 					break;
 				}
 				if (input[2] == 'i') {
-					r_core_cmdf (core, "afcl %s",
-						r_config_get (core->config, "anal.cc"));
+					r_core_callf (core, "afcl %s", r_config_get (core->config, "anal.cc"));
 					break;
 				}
 				R_LOG_ERROR ("afc: Cannot find function here");
@@ -7370,20 +7441,19 @@ static int cmd_af(RCore *core, const char *input) {
 		case 'R': { // "afcR"
 			/* very slow, but im tired of waiting for having this, so this is the quickest implementation */
 			int i;
-			char *cc = r_core_cmd_str (core, "k anal/cc/default.cc");
-			r_str_trim (cc);
+			const char *cc = r_anal_cc_default (core->anal);
+			if (!cc) {
+				break;
+			}
 			for (i = 0; i < 6; i++) {
-				char *res = r_core_cmd_strf (core, "k anal/cc/cc.%s.arg%d", cc, i);
-				r_str_trim_nc (res);
-				if (*res) {
-					char *row = r_core_cmd_strf (core, "drr~%s 0x", res);
+				const char *reg = sdb_const_getf (core->anal->sdb_cc, NULL, "cc.%s.arg%d", cc, i);
+				if (R_STR_ISNOTEMPTY (reg) && r_str_is_r2safe (reg)) {
+					char *row = r_core_cmd_strf (core, "drr~%s 0x", reg);
 					r_str_trim (row);
 					r_cons_printf (core->cons, "arg[%d] %s\n", i, row);
 					free (row);
 				}
-				free (res);
 			}
-			free (cc);
 			break;
 		}
 		case '?': // "afc?"
@@ -16220,6 +16290,8 @@ static void cmd_aae(RCore *core, const char *input) {
 	r_config_set_b (core->config, "log.hints", log_hints);
 }
 
+#include "cmd_anal_owners.inc.c"
+
 static bool cmd_anal_all(RCore *core, const char *input) {
 	if (*input == '?') {
 		r_cons_cmd_help (core->cons, help_msg_aa);
@@ -16422,6 +16494,13 @@ static bool cmd_anal_all(RCore *core, const char *input) {
 		break;
 	case 'T': // "aaT"
 		cmd_anal_aftertraps (core, input + 1);
+		break;
+	case 'O': // "aaO"
+		if (input[1]) {
+			r_cons_cmd_help_match (core->cons, help_msg_aa, "aaO", 0, true);
+		} else {
+			analyze_symbol_owners (core);
+		}
 		break;
 	case 'o': // "aao"
 		if (input[1] == '?') { // "aao?"
