@@ -293,6 +293,7 @@ static void riscv_set_val_reg(RVecRArchValue *vals, const char *name) {
 	const char *reg = riscv_reg_name (name);
 	if (reg) {
 		RAnalValue *val = RVecRArchValue_emplace_back (vals);
+		val->type = R_ANAL_VAL_REG;
 		val->reg = reg;
 	}
 }
@@ -300,6 +301,7 @@ static void riscv_set_val_reg(RVecRArchValue *vals, const char *name) {
 static void riscv_set_val_imm(RVecRArchValue *vals, const char *arg) {
 	if (riscv_arg_is_imm (arg)) {
 		RAnalValue *val = RVecRArchValue_emplace_back (vals);
+		val->type = R_ANAL_VAL_IMM;
 		val->imm = (st64)r_num_math (NULL, arg);
 	}
 }
@@ -313,37 +315,41 @@ static void riscv_set_val_reg_or_imm(RVecRArchValue *vals, const char *arg) {
 	}
 }
 
-static bool riscv_is_stack_reg_name(const char *name) {
-	return name && (!strcmp (name, riscv_gpr_names[X_SP]) || !strcmp (name, "s0"));
-}
-
 static bool riscv_mnemonic_is(const char *name, const char *mnemonic) {
 	size_t len = strlen (mnemonic);
 	return r_str_startswith (name, mnemonic) && (!name[len] || name[len] == ' ' || name[len] == '\t');
 }
 
 static void riscv_fillval(RAnalOp *op, riscv_args_t *args) {
-	if (!op || !args || !args->num) {
+	if (args->num < 2) {
 		return;
 	}
-	const int type = op->type & R_ANAL_OP_TYPE_MASK;
-	switch (type) {
-	case R_ANAL_OP_TYPE_STORE:
+	int i = 0;
+	switch (op->type & R_ANAL_OP_TYPE_MASK) {
+	case R_ANAL_OP_TYPE_CJMP:
 		break;
-	case R_ANAL_OP_TYPE_LOAD:
+	case R_ANAL_OP_TYPE_ADD:
+	case R_ANAL_OP_TYPE_SUB:
+	case R_ANAL_OP_TYPE_MUL:
+	case R_ANAL_OP_TYPE_DIV:
+	case R_ANAL_OP_TYPE_MOD:
+	case R_ANAL_OP_TYPE_AND:
+	case R_ANAL_OP_TYPE_OR:
+	case R_ANAL_OP_TYPE_XOR:
+	case R_ANAL_OP_TYPE_NOT:
+	case R_ANAL_OP_TYPE_MOV:
+	case R_ANAL_OP_TYPE_CMP:
+	case R_ANAL_OP_TYPE_SHL:
+	case R_ANAL_OP_TYPE_SHR:
+	case R_ANAL_OP_TYPE_SAR:
+		riscv_set_val_reg (&op->dsts, arg_n (args, 0));
+		i = 1;
 		break;
 	default:
-		if (args->num < 2 || !riscv_is_stack_reg_name (arg_n (args, 1))) {
-			break;
-		}
-		riscv_set_val_reg (&op->dsts, arg_n (args, 0));
-		{
-			int i;
-			for (i = 1; i < args->num; i++) {
-				riscv_set_val_reg_or_imm (&op->srcs, arg_n (args, i));
-			}
-		}
-		break;
+		return;
+	}
+	for (; i < args->num; i++) {
+		riscv_set_val_reg_or_imm (&op->srcs, arg_n (args, i));
 	}
 }
 
@@ -442,6 +448,19 @@ static bool riscv_decode_branch(RAnalOp *op, const struct riscv_opcode *opcode, 
 		riscv_fillval (op, &args);
 	}
 	return true;
+}
+
+static void riscv_esil_load(RAnalOp *op, riscv_args_t *args, int bytes, bool extend) {
+	const char *rd = arg_n (args, 0);
+	const char *base = arg_n (args, 2);
+	const char *offset = arg_n (args, 1);
+	if (!strcmp (rd, "0")) {
+		esilprintf (op, "%s,%s,+,[%d],POP", base, offset, bytes);
+	} else if (extend) {
+		esilprintf (op, "%d,%s,%s,+,[%d],~,%s,=", bytes * 8, base, offset, bytes, rd);
+	} else {
+		esilprintf (op, "%s,%s,+,[%d],%s,=", base, offset, bytes, rd);
+	}
 }
 
 static void riscv_esil_mul(RAnalOp *op, insn_t match, int xlen, const char *rd, const char *rs1, const char *rs2) {
@@ -547,6 +566,22 @@ static bool riscv_decode(RArchSession *s, RAnalOp *op, RArchDecodeMask mask) {
 	if (len >= op->size && riscv_decode_branch (op, o, word, xlen, mask)) {
 		return true;
 	}
+	// Only discard pure integer results. Loads to x0 must still access memory.
+	if (!EXTRACT_OPERAND (RD, word)) {
+		switch (word & OP_MASK_OP) {
+		case MATCH_ADD:
+		case MATCH_ADDI:
+		case MATCH_ADDW:
+		case MATCH_ADDIW:
+		case MATCH_LUI:
+		case MATCH_AUIPC:
+			op->type = R_ANAL_OP_TYPE_NOP;
+			if (mask & R_ARCH_OP_MASK_ESIL) {
+				esilprintf (op, ",");
+			}
+			return true;
+		}
+	}
 	riscv_args_t args = { 0 };
 	if (mask & (R_ARCH_OP_MASK_ESIL | R_ARCH_OP_MASK_VAL)) {
 		get_riscv_args (&args, o->args, word, addr);
@@ -563,9 +598,7 @@ static bool riscv_decode(RArchSession *s, RAnalOp *op, RArchDecodeMask mask) {
 			const char *rd = arg_n (&args, 0);
 			const char *rs1 = arg_n (&args, 1);
 			const char *rs2 = arg_n (&args, 2);
-			if (!strcmp (rd, "0")) {
-				esilprintf (op, ",");
-			} else if (op->type == R_ANAL_OP_TYPE_MUL) {
+			if (op->type == R_ANAL_OP_TYPE_MUL) {
 				riscv_esil_mul (op, o->match, xlen, rd, rs1, rs2);
 			} else {
 				riscv_esil_divrem (op, xlen, word_op, rd, rs1, rs2);
@@ -576,6 +609,7 @@ static bool riscv_decode(RArchSession *s, RAnalOp *op, RArchDecodeMask mask) {
 		}
 		return true;
 	}
+	const bool set_less = o->match == MATCH_SLTU || o->match == MATCH_SLTIU || o->match == MATCH_SLT || o->match == MATCH_SLTI;
 	const char *name = op->mnemonic? op->mnemonic: o->name;
 	const char *arg = strstr (name, "0x");
 	if (!arg) {
@@ -640,6 +674,8 @@ static bool riscv_decode(RArchSession *s, RAnalOp *op, RArchDecodeMask mask) {
 				op->stackop = R_ANAL_STACK_INC;
 				op->stackptr = r_num_math (NULL, ARG (2));
 			}
+		} else if (is_any ("not ")) {
+			esilprintf (op, "0xffffffffffffffff,%s,^,%s,=", ARG (1), ARG (0));
 		} else if (r_str_startswith (name, "xor")) {
 			esilprintf (op, "%s,%s,^,%s,=", ARG (2), ARG (1), ARG (0));
 		} else if (r_str_startswith (name, "or")) {
@@ -648,17 +684,19 @@ static bool riscv_decode(RArchSession *s, RAnalOp *op, RArchDecodeMask mask) {
 			esilprintf (op, "%s,%s,&,%s,=", ARG (2), ARG (1), ARG (0));
 		} else if (r_str_startswith (name, "auipc")) {
 			esilprintf (op, "%s000,0x%" PFMT64x ",+,%s,=", ARG (1), addr, ARG (0));
-		} else if (r_str_startswith (name, "sll")) {
-			esilprintf (op, "%s,%s,<<,%s,=", ARG (2), ARG (1), ARG (0));
-			if (name[3] == 'w' || !strncmp (name, "slliw", 5)) {
-				r_strbuf_appendf (&op->esil, ",32,%s,~=", ARG (0));
-			}
+		} else if (o->match == MATCH_SLL || o->match == MATCH_SRL || o->match == MATCH_SRA) {
+			const char *shift = o->match == MATCH_SLL? "<<": o->match == MATCH_SRL? ">>": "ASR";
+			esilprintf (op, "0x%x,%s,&,%s,%s,%s,=", xlen - 1, ARG (2), ARG (1), shift, ARG (0));
+		} else if (is_any ("sllw", "slliw")) {
+			esilprintf (op, "32,0x1f,%s,&,%s,<<,~,%s,=", ARG (2), ARG (1), ARG (0));
 		} else if (is_any ("srlw", "srliw")) {
-			esilprintf (op, "%s,0xffffffff,%s,&,>>,%s,=", ARG (2), ARG (1), ARG (0));
-		} else if (r_str_startswith (name, "srl")) {
-			esilprintf (op, "%s,%s,>>,%s,=", ARG (2), ARG (1), ARG (0));
+			esilprintf (op, "32,0x1f,%s,&,0xffffffff,%s,&,>>,~,%s,=", ARG (2), ARG (1), ARG (0));
 		} else if (is_any ("sraw", "sraiw")) {
 			esilprintf (op, "0x1f,%s,&,32,%s,~,ASR,%s,=", ARG (2), ARG (1), ARG (0));
+		} else if (r_str_startswith (name, "sll")) {
+			esilprintf (op, "%s,%s,<<,%s,=", ARG (2), ARG (1), ARG (0));
+		} else if (r_str_startswith (name, "srl")) {
+			esilprintf (op, "%s,%s,>>,%s,=", ARG (2), ARG (1), ARG (0));
 		} else if (r_str_startswith (name, "sra")) {
 			esilprintf (op, "%s,%s,ASR,%s,=", ARG (2), ARG (1), ARG (0));
 		}
@@ -707,22 +745,13 @@ static bool riscv_decode(RArchSession *s, RAnalOp *op, RArchDecodeMask mask) {
 		}
 		// loads
 		else if (is_any ("ld ", "ldsp ")) {
-			esilprintf (op, "%s,%s,+,[8],%s,=", ARG (2), ARG (1), ARG (0));
+			riscv_esil_load (op, &args, 8, false);
 		} else if (is_any ("lw ", "lwu ", "lwsp")) {
-			esilprintf (op, "%s,%s,+,[4],%s,=", ARG (2), ARG (1), ARG (0));
-			if ((s->config->bits == 64) && is_any ("lwu ")) {
-				r_strbuf_appendf (&op->esil, ",32,%s,~=", ARG (0));
-			}
+			riscv_esil_load (op, &args, 4, xlen == 64 && !is_any ("lwu "));
 		} else if (is_any ("lh ", "lhu ", "lhsp")) {
-			esilprintf (op, "%s,%s,+,[2],%s,=", ARG (2), ARG (1), ARG (0));
-			if (!is_any ("lhu")) {
-				r_strbuf_appendf (&op->esil, ",16,%s,~=", ARG (0));
-			}
+			riscv_esil_load (op, &args, 2, !is_any ("lhu "));
 		} else if (is_any ("lb ", "lbu ", "lbsp")) {
-			esilprintf (op, "%s,%s,+,[1],%s,=", ARG (2), ARG (1), ARG (0));
-			if (!is_any ("lbu")) {
-				r_strbuf_appendf (&op->esil, ",8,%s,~=", ARG (0));
-			}
+			riscv_esil_load (op, &args, 1, !is_any ("lbu "));
 		} else if (is_any ("lfq ", "lfqsp")) {
 			esilprintf (op, "%s,%s,+,[16],%s,=", ARG (2), ARG (1), ARG (0));
 		} else if (is_any ("lfd ", "lfdsp")) {
@@ -809,8 +838,11 @@ static bool riscv_decode(RArchSession *s, RAnalOp *op, RArchDecodeMask mask) {
 			esilprintf (op, "%s,%s,!=,%s,=", ARG (2), ARG (1), ARG (0));
 		} else if (is_any ("sle ")) {
 			esilprintf (op, "%s,%s,<=,%s,=", ARG (2), ARG (1), ARG (0));
-		} else if (is_any ("slt ")) {
-			esilprintf (op, "%s,%s,<,%s,=", ARG (2), ARG (1), ARG (0));
+		} else if (o->match == MATCH_SLTU || o->match == MATCH_SLTIU) {
+			const char *mask = xlen == 64? ",0x8000000000000000,^": ",0xffffffff,&";
+			esilprintf (op, "%s%s,%s%s,<,%s,=", ARG (2), mask, ARG (1), mask, ARG (0));
+		} else if (o->match == MATCH_SLT || o->match == MATCH_SLTI) {
+			esilprintf (op, xlen == 64? "%s,%s,<,%s,=": "32,%s,~,32,%s,~,<,%s,=", ARG (2), ARG (1), ARG (0));
 		} else if (is_any ("sge ")) {
 			esilprintf (op, "%s,%s,>=,%s,=", ARG (2), ARG (1), ARG (0));
 		} else if (is_any ("sgt ")) {
@@ -881,6 +913,9 @@ static bool riscv_decode(RArchSession *s, RAnalOp *op, RArchDecodeMask mask) {
 		op->type = R_ANAL_OP_TYPE_OR;
 	} else if (is_any ("not")) {
 		op->type = R_ANAL_OP_TYPE_NOT;
+	} else if (set_less) {
+		op->type = R_ANAL_OP_TYPE_CMP;
+		op->sign = o->match == MATCH_SLT || o->match == MATCH_SLTI;
 	} else if (is_any ("c.nop", "nop", "cnop")) {
 		op->type = R_ANAL_OP_TYPE_NOP;
 	} else if (is_any ("sll", "slli", "sllw", "slliw", "c.slli")) {
