@@ -789,6 +789,7 @@ R_API void r_core_anal_cc_init(RCore *core) {
 		}
 	}
 	priv->old_bits = bits;
+	priv->saved_cc = NULL;
 	free (priv->old_arch);
 	priv->old_arch = strdup (anal_arch);
 #if HAVE_GPERF
@@ -983,8 +984,13 @@ static bool bin_info(RCore *core, PJ *pj, int mode, ut64 laddr) {
 		}
 		r_core_anal_type_init (core);
 		r_core_anal_cc_init (core);
+		RCorePriv *priv = core->priv;
 		if (info->default_cc && r_anal_cc_exist (core->anal, info->default_cc)) {
+			const char *saved = priv->saved_cc? priv->saved_cc: r_anal_cc_default (core->anal);
 			r_config_set (core->config, "anal.cc", info->default_cc);
+			priv->saved_cc = saved;
+		} else if (priv->saved_cc) {
+			r_config_set (core->config, "anal.cc", priv->saved_cc);
 		}
 	} else if (IS_MODE_SIMPLE (mode)) {
 		r_cons_printf (core->cons, "arch %s\n", info->arch);
@@ -2702,10 +2708,6 @@ static bool bin_imports(RCore *core, PJ *pj, int mode, int va, const char *name)
 						rowname);
 				}
 
-				if (import->descriptor && import->descriptor[0]) {
-					// Uh?
-					r_cons_printf (core->cons, " descriptor=%s", import->descriptor);
-				}
 				if (!IS_MODE_NORMAL (mode)) {
 					r_cons_newline (core->cons);
 				}
@@ -5366,12 +5368,20 @@ static void bin_pe_versioninfo(RCore *core, PJ *pj, int mode) {
 			r_cons_newline (core->cons);
 		}
 	}
-	do {
+	for (num_version = 0;; num_version++) {
 		char *path_version = r_str_newf (format_version, num_version);
 		sdb = sdb_ns_path (core->sdb, path_version, 0);
 		if (!sdb) {
 			free (path_version);
 			break;
+		}
+		if (num_version > 0) {
+			if (IS_MODE_JSON (mode)) {
+				pj_end (pj);
+				pj_o (pj);
+			} else {
+				r_cons_newline (core->cons);
+			}
 		}
 		if (IS_MODE_JSON (mode)) {
 			pj_ko (pj, "VS_FIXEDFILEINFO");
@@ -5386,7 +5396,7 @@ static void bin_pe_versioninfo(RCore *core, PJ *pj, int mode) {
 				pj_end (pj);
 			}
 			free (path_version);
-			break;
+			continue;
 		}
 		ut32 file_version_ms = sdb_num_get (sdb, "FileVersionMS", 0);
 		ut32 file_version_ls = sdb_num_get (sdb, "FileVersionLS", 0);
@@ -5465,9 +5475,8 @@ static void bin_pe_versioninfo(RCore *core, PJ *pj, int mode) {
 		if (IS_MODE_JSON (mode)) {
 			pj_end (pj);
 		}
-		num_version++;
 		free (path_version);
-	} while (sdb);
+	}
 	if (IS_MODE_JSON (mode)) {
 		pj_end (pj);
 	}
