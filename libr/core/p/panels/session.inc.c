@@ -41,7 +41,7 @@ static void panels_process(RCore *core, RPanels *panels) {
 	r_cons_set_interactive (core->cons, true);
 	r_core_visual_showcursor (core, false);
 repeat:
-	r_cons_enable_mouse (core->cons, true);
+	r_cons_enable_mouse (core->cons, r_config_get_b (core->config, "scr.wheel"));
 	core->panels = panels;
 	core->cons->event_resize = NULL; // avoid running old event with new data
 	core->cons->event_data = core;
@@ -101,6 +101,12 @@ virtualmouse:
 	const bool wheel_event = core->cons->mouse_event && !core->cons->drag_event &&
 		(key == 'h' || key == 'j' || key == 'k' || key == 'l');
 	if (wheel_event && panels->mode != PANEL_MODE_MENU) {
+		const int x = core->cons->click_x;
+		const int y = core->cons->click_y - r_config_get_i (core->config, "scr.notch");
+		if (x > 0 && y > PANEL_HEADER_H && y < panels->can->h) {
+			r_panels_select_mouse_panel (core, r_panels_get_panel_idx_in_pos (core, x, y));
+			cur = r_panels_get_cur_panel (panels);
+		}
 		if (cur->model->directionCb) {
 			r_cons_switchbuf (core->cons, false);
 			r_panels_wheel_direction (core, cur, key);
@@ -789,7 +795,6 @@ exit:
 
 static void panels_open(RCore *core) {
 	core->visual.fromVisual = core->vmode;
-	r_config_set_b (core->config, "scr.wheel", true);
 	RPanelsRoot *panels_root = core->panels_root;
 	if (panels_root) {
 		const char *pdc_now = r_config_get (core->config, "cmd.pdc");

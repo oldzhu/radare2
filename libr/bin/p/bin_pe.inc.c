@@ -2,6 +2,7 @@
 
 #include <limits.h>
 #include <r_bin.h>
+#include <sdb/set.h>
 #include "../i/private.h"
 #include "../format/go/go.h"
 #include "pe/pe.h"
@@ -921,6 +922,56 @@ static bool has_uncaps_exports(RBinPEObj *pe, RVecPEExport *exports) {
 	return false;
 }
 
+// x64 states the start and the end of every function in the exception
+// directory, so a stripped PE64 has functions without a single symbol
+static void pdata_symbols(RBinFile *bf, RBinPEObj *pe, RVecRBinSymbol *ret, int limit) {
+	PE_(image_data_directory) *dir = &pe->data_directory[PE_IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+	if (pe->nt_headers->file_header.Machine != PE_IMAGE_FILE_MACHINE_AMD64 || !dir->VirtualAddress) {
+		return;
+	}
+	const ut64 image_base = PE_(r_bin_pe_get_image_base) (pe);
+	const ut32 image_size = pe->optional_header->SizeOfImage;
+	const ut64 count = R_MIN (dir->Size, r_buf_size (bf->buf)) / sizeof (PE64_RUNTIME_FUNCTION);
+	SetU *starts = set_u_new ();
+	RBinSymbol *ptr;
+	R_VEC_FOREACH (ret, ptr) {
+		set_u_add (starts, ptr->vaddr);
+	}
+	ut64 i;
+	for (i = 0; i < count; i++) {
+		ut8 entry[sizeof (PE64_RUNTIME_FUNCTION)];
+		const ut64 paddr = PE_(va2pa) (pe, dir->VirtualAddress + i * sizeof (entry));
+		if (r_buf_read_at (bf->buf, paddr, entry, sizeof (entry)) != sizeof (entry)) {
+			break;
+		}
+		const ut32 begin = r_read_le32 (entry);
+		const ut32 end = r_read_le32 (entry + 4);
+		const ut32 unwind = r_read_le32 (entry + 8);
+		if (!begin || end <= begin || end > image_size) {
+			continue;
+		}
+		// chained entries are fragments of another function
+		if (unwind & 1 || (r_buf_read8_at (bf->buf, PE_(va2pa) (pe, unwind)) >> 3) & PE64_UNW_FLAG_CHAININFO) {
+			continue;
+		}
+		// a symbol that already starts here is the better name for it
+		if (set_u_contains (starts, image_base + begin)) {
+			continue;
+		}
+		if (limit_reached_vec (ret, limit) || !(ptr = RVecRBinSymbol_emplace_back (ret))) {
+			break;
+		}
+		set_u_add (starts, image_base + begin);
+		ptr->name = r_bin_name_new_from (r_str_newf ("func.%08x", begin));
+		ptr->type = R_BIN_TYPE_FUNC_STR;
+		ptr->bind = R_BIN_BIND_LOCAL_STR;
+		ptr->vaddr = image_base + begin;
+		ptr->paddr = PE_(va2pa) (pe, begin);
+		ptr->attr.size = end - begin;
+	}
+	set_u_free (starts);
+}
+
 static bool symbols_vec(RBinFile *bf) {
 	RBinSymbol *ptr = NULL;
 	RVecPEImport *imports = NULL;
@@ -1043,6 +1094,9 @@ static bool symbols_vec(RBinFile *bf) {
 			.v2p = go_pe_v2p,
 		};
 		r_bin_go_load_symbols (&ld, ret);
+	}
+	if (bf->rbin->options.load_unnamed) {
+		pdata_symbols (bf, pe, ret, limit);
 	}
 	find_pe_overlay (bf);
 	return true;

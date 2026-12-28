@@ -2958,7 +2958,8 @@ static bool toggle_bb(RCore *core, ut64 addr) {
 static int process_get_click(RCore *core, int ch) {
 	int x, y;
 	if (r_cons_get_click (core->cons, &x, &y)) {
-		if (y == 1) {
+		RCorePriv *priv = core->priv;
+		if (y == priv->visual_title_row) {
 			if (x < 13) {
 				ch = '_';
 			} else if (x < 20) {
@@ -2966,13 +2967,19 @@ static int process_get_click(RCore *core, int ch) {
 			} else if (x < 24) {
 				ch = 9;
 			}
-		} else if (y == 2) {
-			if (x < 2) {
+		} else if (priv->visual_tabs_row && y == priv->visual_tabs_row && core->visual.tabs) {
+			if (core->visual.color && x == 1) {
 				visual_closetab (core);
-			} else if (x < 5) {
+			} else if (core->visual.color && x == 2) {
 				visual_newtab (core);
 			} else {
-				visual_nexttab (core);
+				RStrBuf bar;
+				r_strbuf_init (&bar);
+				int index = visual_tab_bar (core, &bar, x);
+				r_strbuf_fini (&bar);
+				if (index != core->visual.tab) {
+					visual_nthtab (core, index);
+				}
 			}
 			return 0;
 		} else {
@@ -3030,13 +3037,12 @@ R_API int r_core_visual_cmd(RCore *core, const char *arg) {
 		ch = 'q';
 	}
 	ch = r_cons_arrow_to_hjkl (core->cons, ch);
-	const bool is_wheel = core->cons->mouse_event;
+	const bool is_wheel = core->cons->mouse_event && !core->cons->drag_event;
 	if (is_wheel && (ch == 'h' || ch == 'l') &&
 			!r_config_get_b (core->config, "scr.wheel.hscroll")) {
 		return 1;
 	}
-	int wheelspeed = (is_wheel && !core->cons->drag_event)
-		? r_config_get_i (core->config, "scr.wheel.speed"): 1;
+	int wheelspeed = is_wheel? r_config_get_i (core->config, "scr.wheel.speed"): 1;
 	ch = visual_nkey (core, ch);
 	if (visual_is_pdc (&core->visual) && !strchr ("hjklJKsS", ch)) {
 		visual_pdc_clear (core);
@@ -3684,7 +3690,7 @@ R_API int r_core_visual_cmd(RCore *core, const char *arg) {
 					}
 				}
 			} else {
-				if (r_config_get_b (core->config, "scr.wheel.nkey")) {
+				if (is_wheel && r_config_get_b (core->config, "scr.wheel.nkey")) {
 					int i, distance = numbuf_pull (core);
 					if (distance < 1)  {
 						distance =  1;
@@ -3774,7 +3780,7 @@ R_API int r_core_visual_cmd(RCore *core, const char *arg) {
 					cursor_prevrow (core, false);
 				}
 			} else {
-				if (r_config_get_b (core->config, "scr.wheel.nkey")) {
+				if (is_wheel && r_config_get_b (core->config, "scr.wheel.nkey")) {
 					int i, distance = numbuf_pull (core);
 					if (distance < 1)  {
 						distance =  1;
@@ -4435,9 +4441,11 @@ static void visual_title(RCore *core, int color) {
 			}
 		}
 		const int tabsCount = __core_visual_tab_count (core);
-		if (tabsCount > 0) {
-			const char *kolor = core->cons->context->pal.prompt;
-			char *tabstring = __core_visual_tab_string (core, kolor);
+		RCorePriv *priv = core->priv;
+		priv->visual_tabs_row = 0;
+		if (tabsCount > 0 && hexcols >= 4) {
+			priv->visual_tabs_row = priv->visual_title_row + r_str_char_count (title, '\n');
+			char *tabstring = __core_visual_tab_string (core);
 			if (tabstring) {
 				title = r_str_append (title, tabstring);
 				free (tabstring);
@@ -4653,6 +4661,28 @@ static void show_cursor(RCore *core) {
 	}
 }
 
+static char *visual_debug_command(RCore *core) {
+	const ut64 addr = core->addr;
+	char *dr = r_core_cmd_str (core, "dr 1~?");
+	const bool have_flags = dr && *dr != '0';
+	free (dr);
+	const char *regs = r_config_get_b (core->config, "dbg.slow")? "drr": "dr=";
+	const char *code = core->visual.disMode == DIS_MODE_PDC? "pdc": "pd $r";
+	const char *stack = r_config_get (core->config, "cmd.stack");
+	const bool custom = R_STR_ISNOTEMPTY (stack);
+	char args[64] = {0};
+	if (!custom) {
+		stack = r_config_get_b (core->config, "stack.annotated")? "pxa": stackPrintCommand (core);
+		const int size = r_config_get_i (core->config, "stack.size");
+		const int delta = r_config_get_i (core->config, "stack.delta");
+		snprintf (args, sizeof (args), " %d@$$%+d", size, delta);
+	}
+	const bool diq = !custom && r_config_get_b (core->config, "cfg.debug");
+	return r_str_newf ("%s%s;%s%s;?t1;%s;%s?t1;ss 0x%"PFMT64x";%s%s",
+		diq? "diq;": "", core->visual.debugstr, stack, args, regs,
+		have_flags? "drcq;": "", addr, custom? "": "afal;", code);
+}
+
 R_IPI void visual_refresh(RCore *core) {
 	R_RETURN_IF_FAIL (core);
 	RCons *cons = core->cons;
@@ -4709,9 +4739,17 @@ R_IPI void visual_refresh(RCore *core) {
 	for (i = 0; i < notch; i++) {
 		r_cons_printf (cons, R_CONS_CLEAR_LINE"\n");
 	}
+	RCorePriv *priv = core->priv;
+	priv->visual_title_row = notch + 1;
 	vi = r_config_get (core->config, "cmd.vprompt");
 	if (R_STR_ISNOTEMPTY (vi)) {
+		size_t before, after;
+		r_cons_get_buffer (cons, &before);
 		r_core_cmd0 (core, vi);
+		const char *buf = r_cons_get_buffer (cons, &after);
+		if (after > before) {
+			priv->visual_title_row += r_str_char_count (buf + before, '\n');
+		}
 	}
 	visual_title (core, core->visual.color);
 	const char *vi2 = r_config_get (core->config, "cmd.vprompt2");
@@ -4746,7 +4784,8 @@ R_IPI void visual_refresh(RCore *core) {
 					pxw, size, core->addr);
 		} else {
 			core->print->screen_bounds = 1LL;
-			cmd_str = strdup ((core->visual.zoom ? "pz" : vprintcmd (core, false)));
+			const char *cmd = core->visual.zoom? "pz": vprintcmd (core, false);
+			cmd_str = cmd == core->visual.debugstr? visual_debug_command (core): strdup (cmd);
 		}
 	}
 	if (R_STR_ISNOTEMPTY (cmd_str)) {
@@ -4986,41 +5025,9 @@ dodo:
 		skip = fix_cursor (core);
 		r_cons_show_cursor (cons, false);
 		r_cons_set_raw (cons, true);
-		const int ref = r_config_get_i (core->config, "dbg.slow");
 		if (core->visual.printidx == R_CORE_VISUAL_MODE_DB) {
-			const char *code = core->visual.disMode == DIS_MODE_PDC? "pdc": "pd $r";
-			const bool pxa = r_config_get_b (core->config, "stack.annotated");
-			const char *reg = r_config_get (core->config, "stack.reg");
-			const int size = r_config_get_i (core->config, "stack.size");
-			const int delta = r_config_get_i (core->config, "stack.delta");
-			const char *cmdvhex = r_config_get (core->config, "cmd.stack");
-			char *dr1 = r_core_cmd_str (core, "dr 1~?");
-			bool have_flags = false;
-			if (dr1) {
-				have_flags = (*dr1 != '0');
-				free (dr1);
-			}
-
-			if (R_STR_ISNOTEMPTY (cmdvhex)) {
-				snprintf (core->visual.debugstr, sizeof (core->visual.debugstr),
-					"?t0;f tmp;sr %s;%s;?t1;%s;%s?t1;"
-					"ss tmp;f-tmp;%s", reg, cmdvhex,
-					ref? "drr": "dr=", have_flags?"drcq;": "", code);
-				core->visual.debugstr[sizeof (core->visual.debugstr) - 1] = 0;
-			} else {
-				const bool cfg_debug = r_config_get_b (core->config, "cfg.debug");
-				const char *pxw = stackPrintCommand (core);
-				const char sign = (delta < 0)? '+': '-';
-				const int absdelta = R_ABS (delta);
-				snprintf (core->visual.debugstr, sizeof (core->visual.debugstr),
-					"%s?t0;f tmp;sr %s;%s %d@$$%c%d;"
-					"?t1;%s%s;"
-					"?t1;ss tmp;f-tmp;afal;%s",
-					cfg_debug? "diq;":"",
-					reg, pxa? "pxa": pxw, size, sign, absdelta,
-					have_flags? "drcq;": "",
-					ref? "drr": "dr=", code);
-			}
+			snprintf (core->visual.debugstr, sizeof (core->visual.debugstr), "?t0;ssr %s",
+				r_config_get (core->config, "stack.reg"));
 		}
 		r_cons_show_cursor (core->cons, false);
 		r_cons_enable_mouse (core->cons, r_config_get_b (core->config, "scr.wheel"));
@@ -5114,7 +5121,7 @@ dodo:
 				goto dodo;
 				continue;
 			}
-			if (I->vtmode == 2 && !is_mintty (core->cons)) {
+			if (I->vtmode == 2 && !is_mintty (cons) && !cons->input_state.readbuffer_length) {
 				// Prevent runaway scrolling
 				if (IS_PRINTABLE (ch) || ch == '\t' || ch == '\n') {
 					flush_stdin (core->cons);

@@ -575,6 +575,9 @@ static bool reloc_is_slot_type(ut16 machine, ut32 type) {
 		return type == R_MIPS_GLOB_DAT || type == R_MIPS_JUMP_SLOT;
 	case EM_RISCV:
 		return type == R_RISCV_JUMP_SLOT;
+	case EM_VAX:
+		// R_VAX_GLOB_DAT and R_VAX_JMP_SLOT, the numbers come from the psABI
+		return type == 20 || type == 21;
 	}
 	return false;
 }
@@ -674,6 +677,11 @@ static RBinReloc *reloc_convert(ELFOBJ* eo, RBinElfReloc *rel, ut64 got_addr, RV
 		case R_386_8:        ADD(8,  0); break;
 		case R_386_PC8:      ADD(8, -(st64)P); break;
 		case R_386_COPY:     ADD(32, 0); break; // XXX: copy symbol at runtime
+		// tls slots hold an offset or a module id, filled in at load time
+		case R_386_TLS_TPOFF:    ADD(32, 0); break;
+		case R_386_TLS_TPOFF32:  ADD(32, 0); break;
+		case R_386_TLS_DTPMOD32: ADD(32, 0); break;
+		case R_386_TLS_DTPOFF32: ADD(32, 0); break;
 		case R_386_IRELATIVE:
 			r->is_ifunc = true;
 			SET (32);
@@ -699,6 +707,9 @@ static RBinReloc *reloc_convert(ELFOBJ* eo, RBinElfReloc *rel, ut64 got_addr, RV
 		case R_X86_64_8:         ADD(8,  0); break;
 		case R_X86_64_PC8:       ADD(8, -(st64)P); break;
 		case R_X86_64_GOTPCREL:  ADD(64, got_addr - P); break;
+		// the relaxed forms write a 32-bit pc-relative offset to the got slot
+		case R_X86_64_GOTPCRELX:
+		case R_X86_64_REX_GOTPCRELX: ADD(32, got_addr - P); break;
 		case R_X86_64_COPY:      ADD(64, 0); break; // XXX: copy symbol at runtime
 		case R_X86_64_IRELATIVE: r->is_ifunc = true; SETP (); break;
 		case R_X86_64_TPOFF64:   ADD(64, 0); break;
@@ -938,10 +949,17 @@ static RBinReloc *reloc_convert(ELFOBJ* eo, RBinElfReloc *rel, ut64 got_addr, RV
 		}
 		break;
 	case EM_VAX:
+		// no R_VAX_* constants in the tree yet, the numbers come from the psABI
 		switch (rel->type) {
-		case 21:
-			r->type = R_BIN_RELOC_32;
-			r->vaddr = B + rel->offset;
+		case 19: // R_VAX_COPY
+			ADD (32, 0);
+			break;
+		case 20: // R_VAX_GLOB_DAT
+		case 21: // R_VAX_JMP_SLOT
+			SET (32);
+			break;
+		default:
+			R_LOG_WARN ("Unsupported reloc type %d for vax", rel->type);
 			break;
 		}
 		break;

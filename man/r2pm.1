@@ -65,6 +65,10 @@ JSON output. Requires
 or
 .Fl v .
 Search objects include a
+.Va type
+string, an optional
+.Va category
+string, a
 .Va platforms
 array of strings, a
 .Va binary
@@ -106,9 +110,16 @@ Browse supported packages in a terminal.
 From radare2, run
 .Cm r2pm -V
 or select Package Manager from the Tools menu in visual panels.
-Use Tab and Shift-Tab to cycle forward and backward between All,
-Installed and Binary.
-Move with the arrow keys or j/k and press Enter for details.
+Click or press 1, 2 or 3 to toggle Installed, Binary or Platform.
+Only Platform starts enabled, limiting results to compatible packages.
+Combine toggles to narrow results or press 0 to clear all three.
+The flags ibuwrj indicate installed, binary, Unix, Windows, r2 and QuickJS.
+Press Enter for details including the full platform list.
+Move with the arrow keys or j/k.
+The wheel moves one package per step and ignores horizontal scrolling.
+Click a row to mark it, the filter to edit it or a footer action to run it.
+Inside radare2 the browser uses the current theme, scr.color and scr.wheel.
+Press : for the r2 prompt and enter an empty line to return.
 Press / to filter by name, description or platform, and x to clear.
 Prefix the search term with
 .Cm name: , desc: , platform: , installed:
@@ -122,7 +133,7 @@ Press i to install or update, b to install a binary, u to uninstall,
 U to update the database or r to refresh.
 Space toggles the mark in the left column and X clears all marks.
 With marks, i, b and u apply to every marked package, including those
-hidden by the current tab or filter.
+hidden by filters.
 Otherwise they apply to the highlighted package.
 Refreshing the catalog clears marks.
 Database updates start immediately.
@@ -259,6 +270,22 @@ Shared library extension for plugins (so, dylib or dll)
 User plugin directory, regardless of
 .Fl g
 .El
+.Sh PACKAGE CLASSIFICATION
+Recipes can declare one category and one type after
+.Ic R2PM_DESC .
+.Bd -literal -offset indent
+R2PM_CATEGORY "Analysis"
+R2PM_TYPE "Plugin"
+.Ed
+.Pp
+Categories are Decompilers, Debugging, Interfaces, Languages, Architectures,
+Analysis, Extensions and Tools.
+Types are Plugin, Program, Library and Other.
+Names are case-sensitive.
+Database scans warn about unknown or repeated declarations.
+Search JSON omits a missing or invalid category and reports
+.Sy Other
+for a missing or invalid type.
 .Sh PACKAGE PLATFORMS
 Packages can declare their supported operating systems or runtimes with a
 space-separated list, optionally enclosed in double quotes:

@@ -1255,3 +1255,229 @@ EXPECT=<<EOF
 1
 EOF
 RUN
+
+NAME=panels first letter click opens Edit and each submenu activates once
+FILE=malloc://512
+TIMEOUT=10
+CMDS=<<EOF
+e scr.cols=100
+e scr.rows=30
+e scr.bgfill=false
+"<\x1b[<0;12;1M\x1b[<32;12;1M\x1b[<0;12;1m\x1b[<0;17;3M\x1b[<0;17;3m\x1b[<0;41;8M\x1b[<0;41;8m\x1b[<0;71;3M\x1b[<0;71;3mqqqqQ"
+v @e:scr.interactive=true > /dev/null
+e scr.bgfill
+EOF
+EXPECT=<<EOF
+true
+EOF
+RUN
+
+NAME=panels switch directly from File to the Functions frame menu
+FILE=malloc://512
+TIMEOUT=10
+CMDS=<<EOF
+"$capture=v @e:scr.interactive=true > $panel"
+e scr.cols=100
+e scr.rows=30
+e scr.panelborder=true
+"<\x1b[<0;6;1M\x1b[<0;6;1m\x1b[<0;70;3M\x1b[<0;70;3mqQ"
+$capture > /dev/null
+cat $panel~Open Project~?
+cat $panel~Maximize (off)~?
+EOF
+EXPECT=<<EOF
+1
+1
+EOF
+RUN
+
+NAME=visual debugger preserves tmp and seek history across stack views
+FILE=malloc://1024
+ARGS=-a x86 -b 64
+TIMEOUT=10
+CMDS=<<EOF
+e scr.wheel=false
+e scr.feedback=0
+s 0x40
+ar rbx=0x100
+e stack.reg=rbx
+e stack.delta=16
+f tmp=0x77
+<:f view_seen=$$\nq
+Vpp @e:scr.interactive=true > /dev/null
+?v tmp
+?v view_seen
+s*~?
+f-tmp
+"e cmd.stack=f stack_seen=$$;ss 0x88"
+<:f custom_seen=$$\nq
+V @e:scr.interactive=true > /dev/null
+?v stack_seen
+?v custom_seen
+f~tmp~?
+s*~?
+EOF
+EXPECT=<<EOF
+0x77
+0x40
+1
+0x100
+0x40
+0
+1
+EOF
+RUN
+
+NAME=visual new tabs preserve seeks when opened from earlier tabs
+FILE=malloc://1024
+TIMEOUT=10
+CMDS=<<EOF
+e scr.wheel=false
+e scr.feedback=0
+e hex.cols=16
+s 0x40
+<ttjt1ttjjt2:f second=$$\n\ntt2jt3:f third=$$\n\nt4:f fourth=$$\n\nt1:f first=$$\nq
+V @e:scr.interactive=true > /dev/null
+?v first
+?v second
+?v third
+?v fourth
+EOF
+EXPECT=<<EOF
+0x40
+0x50
+0x60
+0x70
+EOF
+RUN
+
+NAME=visual queued arrows and page keys preserve following commands
+FILE=malloc://4096
+TIMEOUT=10
+CMDS=<<EOF
+e scr.wheel=false
+e scr.feedback=0
+e scr.cols=100
+e scr.rows=20
+e hex.cols=16
+s 0x40
+"<\x1b[B:f down_seen=$$\n\n\x1b[6~\x1b[5~\x1b[A:f up_seen=$$\nq"
+V @e:scr.interactive=true > /dev/null
+?v down_seen
+?v up_seen
+EOF
+EXPECT=<<EOF
+0x50
+0x40
+EOF
+RUN
+
+NAME=panels preserve scr.wheel and respect changes inside the session
+FILE=malloc://512
+TIMEOUT=10
+CMDS=<<EOF
+e scr.wheel=false
+<Q
+v @e:scr.interactive=true > /dev/null
+e scr.wheel
+<!Qq
+V @e:scr.interactive=true > /dev/null
+e scr.wheel
+e scr.wheel=true
+<Q
+v @e:scr.interactive=true > /dev/null
+e scr.wheel
+<:e scr.wheel=false\nQ
+v @e:scr.interactive=true > /dev/null
+e scr.wheel
+EOF
+EXPECT=<<EOF
+false
+false
+true
+false
+EOF
+RUN
+
+NAME=visual wheel navigation leaves keyboard arrows and drags independent
+FILE=malloc://1024
+TIMEOUT=10
+CMDS=<<EOF
+e scr.wheel=false
+e scr.feedback=0
+e hex.cols=16
+e scr.wheel.nkey=true
+e scr.wheel.hscroll=false
+e scr.nkey=flag
+f before=0x9
+f after=0x8a
+s 0x40
+"<\x1b[<65;6;6M:f wheel_down=$$\nq"
+V @e:scr.interactive=true > /dev/null
+"<\x1b[<64;6;6M:f wheel_up=$$\nq"
+V @e:scr.interactive=true > /dev/null
+"<2jk\x1b[B:f keys_seen=$$\nq"
+V @e:scr.interactive=true > /dev/null
+"<\x1b[<0;8;5M\x1b[<32;8;4M\x1b[<32;7;4M\x1b[<0;7;4m:f drag_seen=$$\nq"
+V @e:scr.interactive=true > /dev/null
+?v keys_seen
+?v wheel_down
+?v wheel_up
+?v drag_seen
+EOF
+EXPECT=<<EOF
+0x60
+0x8a
+0x9
+0x51
+EOF
+RUN
+
+NAME=visual tab clicks select named tab positions and ignore empty space
+FILE=malloc://1024
+TIMEOUT=10
+CMDS=<<EOF
+e scr.wheel=false
+e scr.feedback=0
+e scr.cols=100
+e scr.rows=20
+e hex.cols=16
+s 0x40
+"<\x1b[<0;3;2M\x1b[<0;3;2mttjttjt1t=longname\n\x1b[<0;32;2M\x1b[<0;32;2m:f hit=$$\n\n\x1b[<0;55;2M\x1b[<0;55;2m:f blank=$$\nq"
+V @e:scr.interactive=true > /dev/null
+?v hit
+?v blank
+s 0x60
+"<t1\x1b[<0;26;2M\x1b[<0;26;2m:f colored=$$\nq"
+V @e:scr.interactive=true,scr.color=1 > /dev/null
+?v colored
+EOF
+EXPECT=<<EOF
+0x60
+0x60
+0x60
+EOF
+RUN
+
+NAME=visual header and tabs follow notch and prompt rows
+FILE=malloc://1024
+ARGS=-a x86 -b 64
+TIMEOUT=10
+CMDS=<<EOF
+e scr.wheel=false
+e scr.feedback=0
+e scr.cols=100
+e scr.rows=20
+e hex.cols=16
+e scr.notch=2
+e cmd.vprompt=?e extra
+s 0x40
+wx 90 @ 0x60
+"<ttjttjt1\x1b[<0;23;5M\x1b[<0;23;5m\x1b[<0;15;1M\x1b[<0;15;1m\x1b[<0;15;4M\x1b[<0;15;4mj:f shifted=$$\nq"
+V @e:scr.interactive=true > /dev/null
+?v shifted
+EOF
+EXPECT=<<EOF
+0x61
+EOF
+RUN

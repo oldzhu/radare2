@@ -33,90 +33,141 @@ R_API void r_hex_from_byte(char *val, ut8 c) {
 	// val[2] = 0
 }
 
-R_API char *r_hex_from_py_str(char *out, const char *code) {
-	if (r_str_startswith (code, "'''")) {
-		const char *s = code + 2;
-		return r_hex_from_c_str (out, &s);
-	}
-	return r_hex_from_c_str (out, &code);
-}
-
-typedef const char *(*SkipCommentFunc)(const char *);
-
-static const char *skip_comment_py(const char *code) {
-	if (*code != '#') {
-		return code;
-	}
-	const char *end = strchr (code, '\n');
-	return end ? end + 1 : code + 1;
-}
-
-static char *hex_from_array(char *out, const char *code, char open, char close, SkipCommentFunc skip_comment) {
-	R_RETURN_VAL_IF_FAIL (out && code, NULL);
-	if (*code != open || !strchr (code, close)) {
+static char *hex_from_str(char *out, const char **code, bool py) {
+	const char *iter = *code;
+	const char quote = *iter;
+	if (quote != '\'' && quote != '"') {
 		return NULL;
 	}
-	code++;
-	for (; *code; code++) {
-		const char *comma = strchr (code, ',');
-		if (!comma) {
-			comma = strchr (code, close);
-		}
-		if (!comma) {
-			break;
-		}
-		char *_word = r_str_ndup (code, comma - code);
-		const char *word = _word;
-		if (skip_comment) {
-			word = skip_comment (word);
-		}
-		while (*word == ' ' || *word == '\t' || *word == '\n') {
-			word++;
-			if (skip_comment) {
-				word = skip_comment (word);
+	const int nquotes = (py && iter[1] == quote && iter[2] == quote)? 3: 1;
+	for (iter += nquotes; *iter && strncmp (iter, *code, nquotes); iter++) {
+		ut8 ch = *iter;
+		if (ch == '\\') {
+			iter++;
+			ch = *iter;
+			switch (ch) {
+			case 'a': ch = '\a'; break;
+			case 'b': ch = '\b'; break;
+			case 'e': ch = 0x1b; break;
+			case 'f': ch = '\f'; break;
+			case 'n': ch = '\n'; break;
+			case 'r': ch = '\r'; break;
+			case 't': ch = '\t'; break;
+			case 'v': ch = '\v'; break;
+			case '\\':
+			case '\'':
+			case '"':
+				break;
+			case '?':
+				// only C has \?, python keeps the backslash
+				if (py) {
+					return NULL;
+				}
+				break;
+			case 'x': {
+				const int hi = hex_digit_value (iter[1]);
+				const int lo = hi < 0? -1: hex_digit_value (iter[2]);
+				if (lo < 0) {
+					return NULL;
+				}
+				ch = (hi << 4) | lo;
+				iter += 2;
+				break;
+			  }
+			default: {
+				// 1 to 3 octal digits, \0 included
+				int i, n = 0;
+				for (i = 0; i < 3 && iter[i] >= '0' && iter[i] <= '7'; i++) {
+					n = (n << 3) | (iter[i] - '0');
+				}
+				// unknown escape, or a value that does not fit in a byte
+				if (!i || n > 0xff) {
+					return NULL;
+				}
+				ch = n;
+				iter += i - 1;
+				break;
+			  }
 			}
 		}
-		if (isdigit ((ut8)*word)) {
-			ut8 n = (ut8)r_num_math (NULL, word);
-			*out++ = abc[(n >> 4) & 0xf];
-			*out++ = abc[n & 0xf];
-		}
-		free (_word);
-		code = comma;
-		if (*code == close) {
-			break;
-		}
+		r_hex_from_byte (out, ch);
+		out += 2;
 	}
+	*code = *iter? iter + nquotes: iter;
 	return out;
 }
 
-R_API char *r_hex_from_py_array(char *out, const char *code) {
-	return hex_from_array (out, code, '[', ']', skip_comment_py);
+// line comments end before the newline, because it is significant in python
+static const char *skip_comment(const char *code, bool py) {
+	if (r_str_startswith (code, py? "#": "//")) {
+		return code + strcspn (code, "\n");
+	}
+	if (!py && r_str_startswith (code, "/*")) {
+		const char *end = strstr (code + 2, "*/");
+		if (end) {
+			return end + 2;
+		}
+		R_LOG_ERROR ("Missing closing comment");
+	}
+	return code;
 }
 
-R_API char* r_hex_from_py(const char *code) {
-	R_RETURN_VAL_IF_FAIL (code, NULL);
-	char * const ret = malloc (strlen (code) * 3);
+static const char *skip_gap(const char *code, const char *gap, bool py) {
+	const char *next = code;
+	do {
+		code = next + strspn (next, gap);
+		next = skip_comment (code, py);
+	} while (next != code);
+	return code;
+}
+
+static char *hex_from_array(char *out, const char *code, bool py) {
+	const char close = py? ']': '}';
+	do {
+		code = skip_gap (code + 1, " \t\r\n", py);
+		const char *word = code;
+		while (*code && *code != ',' && *code != close && skip_comment (code, py) == code) {
+			code++;
+		}
+		if (isdigit ((ut8)*word)) {
+			char *num = r_str_ndup (word, code - word);
+			r_hex_from_byte (out, (ut8)r_num_math (NULL, num));
+			out += 2;
+			free (num);
+		}
+		code = skip_gap (code, " \t\r\n", py);
+	} while (*code == ',');
+	return *code == close? out: NULL;
+}
+
+// convert the first array or string assigned in the code
+static char *hex_from_assign(const char *code, bool py) {
+	char * const ret = malloc (strlen (code) * 2 + 1);
 	if (!ret) {
 		return NULL;
 	}
-	*ret = '\0';
 	char *out = ret;
-	const char *tmp_code = strchr (code, '=');
-	if (tmp_code) {
-		code = tmp_code;
+	const char *opens = py? "['\"": "{\"";
+	const char *assign = strchr (code, '=');
+	if (assign) {
+		code = assign;
 	}
-	for (; *code && *code != '[' && *code != '\''
-	  && *code != '"'; code++) {
-		code = skip_comment_py (code);
-		if (!*code) {
-			break;
+	// python strings need parentheses to span lines
+	bool multiline = !py;
+	while (*code && !strchr (opens, *code)) {
+		multiline |= *code == '(';
+		const char *next = skip_comment (code, py);
+		code = next == code? code + 1: next;
+	}
+	if (*code == *opens) {
+		out = hex_from_array (out, code, py);
+	} else {
+		// adjacent literals are a single string
+		const char *gap = multiline? " \t\r\n\\b": " \tb";
+		while (out && *code && strchr (opens + 1, *code)) {
+			out = hex_from_str (out, &code, py);
+			code = skip_gap (code, gap, py);
 		}
-	}
-	if (*code == '[') {
-		out = r_hex_from_py_array (out, code);
-	} else if (*code == '"' || *code == '\'') {
-		out = r_hex_from_py_str (out, code);
 	}
 	if (!out) {
 		free (ret);
@@ -126,76 +177,9 @@ R_API char* r_hex_from_py(const char *code) {
 	return ret;
 }
 
-R_API char *r_hex_from_c_str(char *out, const char **code) {
-	R_RETURN_VAL_IF_FAIL (out && code, NULL);
-	const char *iter = *code;
-	if (*iter != '\'' && *iter != '"') {
-		return NULL;
-	}
-	const char end_char = *iter;
-	iter++;
-	for (; *iter && *iter != end_char; iter++) {
-		const ut8 it0 = (ut8)*iter;
-		if (it0 == '\\') {
-			iter++;
-			switch (iter[0]) {
-			case 'e': *out++ = '1'; *out++ = 'b'; break;
-			case 'r': *out++ = '0'; *out++ = 'd'; break;
-			case 'n': *out++ = '0'; *out++ = 'a'; break;
-			case 'x': {
-				ut8 c1 = iter[1];
-				if (!c1) {
-					return NULL;
-				}
-				ut8 c2 = iter[2];
-				if (!c2) {
-					return NULL;
-				}
-				int n1 = hex_digit_value (c1);
-				int n2 = hex_digit_value (c2);
-				if (n1 < 0 || n2 < 0) {
-					return NULL;
-				}
-				*out++ = abc[n1];
-				*out++ = abc[n2];
-				iter += 2;
-				break;
-			  }
-			default:
-				if (iter[0] == end_char) {
-					const ut8 escaped = (ut8)*iter;
-					*out++ = abc[escaped >> 4];
-					*out++ = abc[escaped & 0xf];
-				}
-				return NULL;
-			}
-		} else {
-			*out++ = abc[it0 >> 4];
-			*out++ = abc[it0 & 0xf];
-		}
-	}
-	*code = iter;
-	return out;
-}
-
-static const char *skip_comment_c(const char *code) {
-	if (r_str_startswith (code, "/*")) {
-		const char *end = strstr (code, "*/");
-		if (end) {
-			return end + 2;
-		}
-		R_LOG_ERROR ("Missing closing comment");
-	} else if (r_str_startswith (code, "//")) {
-		const char *end = strchr (code, '\n');
-		if (end) {
-			return end + 1;
-		}
-	}
-	return code;
-}
-
-R_API char *r_hex_from_c_array(char *out, const char *code) {
-	return hex_from_array (out, code, '{', '}', skip_comment_c);
+R_API char *r_hex_from_py(const char *code) {
+	R_RETURN_VAL_IF_FAIL (code, NULL);
+	return hex_from_assign (code, true);
 }
 
 /* convert:
@@ -205,89 +189,22 @@ R_API char *r_hex_from_c_array(char *out, const char *code) {
  */
 R_API char *r_hex_from_c(const char *code) {
 	R_RETURN_VAL_IF_FAIL (code, NULL);
-	char * const ret = malloc (strlen (code) * 3);
-	if (!ret) {
-		return NULL;
-	}
-	*ret = '\0';
-	char *out = ret;
-	const char *tmp_code = strchr (code, '=');
-	if (tmp_code) {
-		code = tmp_code;
-	}
-	for (; *code != '\0' && *code != '{' && *code != '"'; code++) {
-		code = skip_comment_c (code);
-		if (!*code) {
-			break;
-		}
-	}
-	if (*code == '{') {
-		out = r_hex_from_c_array (out, code);
-	} else if (*code == '"') {
-		const char *s1, *s2;
-		s1 = code;
-		do {
-			code = s1;
-			out = r_hex_from_c_str (out, &code);
-			if (!out || !*code) {
-				break;
-			}
-			s1 = strchr (code + 1, '"');
-			s2 = strchr (code + 1, ';');
-		} while (s1 && s2 && (s1 <= s2));
-	}
-	if (!out) {
-		free (ret);
-		return NULL;
-	}
-	*out = '\0';
-	return ret;
+	return hex_from_assign (code, false);
 }
 
 R_API char *r_hex_from_js(const char *code) {
 	R_RETURN_VAL_IF_FAIL (code, NULL);
-	const char *s1 = strchr (code, '\'');
-	const char *s2 = strchr (code, '"');
-
-	/* there are no strings in the input */
-	if (!s1 || !s2) {
-		return NULL;
-	}
-
-	const char *start;
-	const char *end;
-	if (s1 < s2) {
-		start = s1;
-		end = strchr (start + 1, '\'');
-	} else {
-		start = s2;
-		end = strchr (start + 1, '"');
-	}
-
-	/* the string isn't properly terminated */
+	const char *start = strpbrk (code, "'\"");
+	const char *end = start? strchr (start + 1, *start): NULL;
+	/* no string found, or it isn't properly terminated */
 	if (!end) {
 		return NULL;
 	}
-
-	size_t slen = end - start;
-	char *str = r_str_ndup (start + 1, slen - 1);
-
-	/* assuming base64 input, output will always be shorter */
-	ut8 *b64d = malloc (slen);
-	if (!b64d) {
-		free (str);
-		return NULL;
-	}
-
-	int olen = r_base64_decode (b64d, str, slen - 1, true);
-	free (str);
-	if (olen < 1) {
-		free (b64d);
-		return NULL;
-	}
-
-	char *out = r_hex_bin2strdup (b64d, olen);
-	free (b64d);
+	// strings are expected to contain base64
+	int len = 0;
+	ut8 *buf = r_base64_decode_dyn (start + 1, end - start - 1, &len, true);
+	char *out = len > 0? r_hex_bin2strdup (buf, len): NULL;
+	free (buf);
 	return out;
 }
 
@@ -299,24 +216,20 @@ R_API char *r_hex_from_js(const char *code) {
  */
 R_API char *r_hex_no_code(const char *code) {
 	R_RETURN_VAL_IF_FAIL (code, NULL);
-	char * const ret = calloc (1, strlen (code) * 3);
+	char * const ret = malloc (strlen (code) * 2 + 1);
 	if (!ret) {
 		return NULL;
 	}
-	*ret = '\0';
 	char *out = ret;
-	out = r_hex_from_c_str (out, &code);
+	do {
+		out = hex_from_str (out, &code, false);
+		code = strchr (code, '"');
+	} while (out && code);
 	if (!out) {
 		free (ret);
 		return NULL;
 	}
-	code = *code? strchr (code + 1, '"'): NULL;
 	*out = '\0';
-	while (out && code) {
-		*out = '\0';
-		out = r_hex_from_c_str (out, &code);
-		code = *code? strchr (code + 1, '"'): NULL;
-	}
 	return ret;
 }
 

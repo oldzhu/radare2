@@ -99,6 +99,14 @@ bool test_r_hex_from_c(void) {
 	r = r_hex_from_c (high_bit);
 	mu_assert_streq (r, "ff", "raw high-bit byte");
 	free (r);
+	s = "char *s = \"a\\\"b\";";
+	r = r_hex_from_c (s);
+	mu_assert_nullable_streq (r, "612262", s);
+	free (r);
+	s = "char *s = \"\\\"\" \"AB\";";
+	r = r_hex_from_c (s);
+	mu_assert_nullable_streq (r, "224142", s);
+	free (r);
 	s = "char *s = \"\\x";
 	r = r_hex_from_c (s);
 	mu_assert_null (r, "truncated hex escape");
@@ -137,6 +145,45 @@ bool test_r_hex_from_py(void) {
 	r = r_hex_from_py (s);
 	mu_assert_streq (r, "af", s);
 	free (r);
+	s = "s = 'a\\'b'";
+	r = r_hex_from_py (s);
+	mu_assert_nullable_streq (r, "612762", s);
+	free (r);
+	s = "s = \"\"\"a\"b\"\"\"";
+	r = r_hex_from_py (s);
+	mu_assert_nullable_streq (r, "612262", s);
+	free (r);
+	s = "s = '''a'b'''";
+	r = r_hex_from_py (s);
+	mu_assert_nullable_streq (r, "612762", s);
+	free (r);
+	s = "s = (\"a\" # \"x\"\n'b') # \"c\"";
+	r = r_hex_from_py (s);
+	mu_assert_nullable_streq (r, "6162", s);
+	free (r);
+	s = "s = \"a\"\n\"b\"";
+	r = r_hex_from_py (s);
+	mu_assert_nullable_streq (r, "61", s);
+	free (r);
+	s = "s = b\"a\" b\"b\"; t = \"c\"";
+	r = r_hex_from_py (s);
+	mu_assert_nullable_streq (r, "6162", s);
+	free (r);
+
+	mu_end;
+}
+
+bool test_r_hex_from_js(void) {
+	const char *s;
+	char *r;
+	s = "var s = \"QUJD\";";
+	r = r_hex_from_js (s);
+	mu_assert_nullable_streq (r, "414243", s);
+	free (r);
+	s = "var s = 'QUJD';";
+	r = r_hex_from_js (s);
+	mu_assert_nullable_streq (r, "414243", s);
+	free (r);
 
 	mu_end;
 }
@@ -164,6 +211,83 @@ bool test_r_hex_no_code(void) {
 	r = r_hex_no_code (s);
 	mu_assert_streq (r, "41424344", s);
 	free (r);
+	s = "\"a\\\"b\" \"c\"";
+	r = r_hex_no_code (s);
+	mu_assert_nullable_streq (r, "61226263", s);
+	free (r);
+	s = "\"ab\" \"c\\q\"";
+	r = r_hex_no_code (s);
+	mu_assert_null (r, "invalid escape in the second string");
+
+	mu_end;
+}
+
+bool test_r_hex_from_code_array(void) {
+	const char *tests[][2] = {
+		{ "int a[] = {1, /* a, b */ 2, // c, d\n 3};", "010203" },
+		{ "int a[] = {1 /* a, b */, 2 // c\n};", "0102" },
+		{ "int a[] = {1,2}; f (3,4); }", "0102" },
+		{ "int a[] = {1,\r\n2,};", "0102" },
+		{ "int a[] = {0x10/2, 1+2, 0x40 | 1};", "080341" },
+		{ "int a[] = {};", "" },
+		{ "int a[] = {1,2", NULL },
+		{ "a = [1, # a, b\n 2 # c\n]", "0102" },
+		{ "a = [1,2]; f([3,4])", "0102" },
+	};
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (tests); i++) {
+		char *r = r_hex_from_code (tests[i][0]);
+		mu_assert_nullable_streq (r, tests[i][1], tests[i][0]);
+		free (r);
+	}
+
+	mu_end;
+}
+
+bool test_r_hex_from_code_strings(void) {
+	const char *tests[][2] = {
+		{ "char *s = /* \"x\" */\"A\" /* \"x\" */ \"B\" // \"x\"\n\"C\";", "414243" },
+		{ "char *s = \"A\" \\\n\"B\"", "4142" },
+		{ "char *a = \"x\", *b = \"y\";", "78" },
+		{ "char *s = \"A\" \"\\q\";", NULL },
+		{ "int a[] = /* c */{1,2};", "0102" },
+		{ "s = # (\"x\"\n'a'\n'b'", "61" },
+		{ "s = 'a' # c\n'b'", "61" },
+		{ "s = ('a' # c\r\n # d\n b'b')", "6162" },
+		{ "s = 'a' '\\q'", NULL },
+	};
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (tests); i++) {
+		char *r = r_hex_from_code (tests[i][0]);
+		mu_assert_nullable_streq (r, tests[i][1], tests[i][0]);
+		free (r);
+	}
+
+	mu_end;
+}
+
+bool test_r_hex_from_code_escapes(void) {
+	const char *tests[][2] = {
+		{ "char *s = \"\\a\\b\\t\\n\\v\\f\\r\";", "0708090a0b0c0d" },
+		{ "char *s = \"\\\\\\?\\'\\\"\\e\";", "5c3f27221b" },
+		{ "char *s = \"a\\\\\" \"b\";", "615c62" },
+		{ "char *s = \"\\0\\08\\101\\1014\\377\";", "000038414134ff" },
+		{ "char *s = \"\\400\";", NULL },
+		{ "char *s = \"\\8\";", NULL },
+		{ "s = '\\a\\b\\t\\n\\v\\f\\r'", "0708090a0b0c0d" },
+		{ "s = '\\\\\\'\\\"'", "5c2722" },
+		{ "s = '\\0\\101\\377'", "0041ff" },
+		{ "s = 'a\\\\' 'b'", "615c62" },
+		{ "s = '\\?'", NULL },
+		{ "s = '\\400'", NULL },
+		{ "\"\\t\\\\\" \"\\0\"", "095c00" },
+	};
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (tests); i++) {
+		char *r = r_hex_from_code (tests[i][0]);
+		mu_assert_nullable_streq (r, tests[i][1], tests[i][0]);
+		free (r);
+	}
 
 	mu_end;
 }
@@ -197,6 +321,15 @@ bool test_r_hex_from_code_truncated(void) {
 	s = strdup ("a=# x\n");
 	r = r_hex_from_code (s);
 	mu_assert_streq (r, "", "python comment ending the input");
+	free (r);
+	free (s);
+	s = strdup ("char a=\"a\\");
+	r = r_hex_from_code (s);
+	mu_assert_null (r, "backslash at end of input");
+	free (s);
+	s = strdup ("char a=\"\\1");
+	r = r_hex_from_code (s);
+	mu_assert_nullable_streq (r, "01", "octal escape at end of input");
 	free (r);
 	free (s);
 
@@ -307,8 +440,12 @@ bool test_bin2str_empty(void) {
 bool all_tests(void) {
 	mu_run_test (test_r_hex_from_c);
 	mu_run_test (test_r_hex_from_py);
+	mu_run_test (test_r_hex_from_js);
 	mu_run_test (test_r_hex_from_code);
 	mu_run_test (test_r_hex_no_code);
+	mu_run_test (test_r_hex_from_code_array);
+	mu_run_test (test_r_hex_from_code_strings);
+	mu_run_test (test_r_hex_from_code_escapes);
 	mu_run_test (test_r_hex_from_code_truncated);
 	mu_run_test (test_str2bin_alloc);
 	mu_run_test (test_str2bin_dup);
