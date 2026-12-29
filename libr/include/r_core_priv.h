@@ -71,6 +71,14 @@ typedef struct r_core_priv_t {
 R_IPI HtUP *r_core_pdc_blocks(RCore *core, RAnalFunction *fcn);
 R_VEC_TYPE_WITH_FINI (RVecDisasmOp, RAnalOp, r_anal_op_fini);
 
+typedef struct {
+	RVecDisasmOp *ops;
+	bool assembly;
+	bool (*on_op)(void *user, RAnal *anal, RAnalOp *op);
+	void (*on_reg)(void *user, RAnal *anal, const char *name, bool write);
+	void *user;
+} RCoreDisasmCapture;
+
 static inline int r_core_disasm_op_cmp(const RAnalOp *op, const void *value) {
 	const ut64 addr = *(const ut64 *)value;
 	return (op->addr > addr) - (op->addr < addr);
@@ -150,6 +158,10 @@ typedef struct r_cmd_table_t {
 	size_t count;
 } RCmdTable;
 R_IPI bool r_cmd_handler_is_recursive(void);
+
+struct r_core_project_t;
+R_IPI void r_project_vc_close(struct r_core_project_t *p, bool save);
+R_IPI void r_project_vc_commit(struct r_core_project_t *p, char *path, const char *message, const char *author);
 
 // One trie entry dispatches every row starting with key; rows are matched by longest name
 R_IPI bool r_cmd_register_table(RCmd *cmd, const char *key, const RCmdTable *table);

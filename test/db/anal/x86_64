@@ -4666,6 +4666,68 @@ esil: rcx,rip,=,r11,0x3c7fd7,&,2,|,rflags,=
 EOF
 RUN
 
+NAME=x86-64 indirect far calls use dword slots unless REX.W is set
+FILE=hex://ff1d0a00000048ff1d0b00000090909028000000340090902a000000000000003400909090909090cb9048cb
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+(trip; aei; aeim 0x1000 0x1000; ar rip=0; ar rsp=0x1800; ar cs=0x23; aes; ar rip; ar cs; ar rsp; aes; ar rip; ar cs; ar rsp; aes; ar rip; ar cs; ar rsp; aes; ar rip; ar cs; ar rsp)
+.(trip)
+?e zydis
+e asm.arch=x86.zydis
+.(trip)
+EOF
+EXPECT=<<EOF
+0x00000028
+0x00000034
+0x000017f8
+0x00000006
+0x00000023
+0x00001800
+0x0000002a
+0x00000034
+0x000017f0
+0x0000000d
+0x00000023
+0x00001800
+zydis
+0x00000028
+0x00000034
+0x000017f8
+0x00000006
+0x00000023
+0x00001800
+0x0000002a
+0x00000034
+0x000017f0
+0x0000000d
+0x00000023
+0x00001800
+EOF
+RUN
+
+NAME=x86-64 indirect far jumps load CS and RIP
+FILE=hex://ff2d0a0000009090909090909090909028000000340090903800000000000000560090909090909048ff2de9ffffff
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+(jumps; aei; aeim 0x1000 0x1000; ar rip=0; ar cs=0x23; aes; ar rip; ar cs; aes; ar rip; ar cs)
+.(jumps)
+?e zydis
+e asm.arch=x86.zydis
+.(jumps)
+EOF
+EXPECT=<<EOF
+0x00000028
+0x00000034
+0x00000038
+0x00000056
+zydis
+0x00000028
+0x00000034
+0x00000038
+0x00000056
+EOF
+RUN
+
 NAME=cdq writes edx: the register is not an argument
 FILE=bins/elf/radare2.c.obj
 CMDS=<<EOF
@@ -4768,5 +4830,47 @@ afvx~0x4
 EOF
 EXPECT=<<EOF
     var_8h  0x4
+EOF
+RUN
+
+NAME=af keeps a jump to an endbr64 inside the sized symbol in the function
+FILE=bins/elf/libc-2.31.so
+CMDS=<<EOF
+af @ sym._IO_gets
+afl
+EOF
+EXPECT=<<EOF
+0x000766c0   24    433 sym._IO_gets
+EOF
+RUN
+
+NAME=af keeps a jump to a push rbp prelude inside the sized symbol in the function
+FILE=bins/elf/analysis/rust_full
+CMDS=<<EOF
+af @ 0x14080
+afl
+axt 0x14160
+EOF
+EXPECT=<<EOF
+0x00014080   22    235 sym.std::path::Components::include_cur_dir::hfba628b03907882c
+sym.std::path::Components::include_cur_dir::hfba628b03907882c 0x140b1 [CODE:--x] jmp 0x14160
+sym.std::path::Components::include_cur_dir::hfba628b03907882c 0x140f5 [CODE:--x] jmp 0x14160
+sym.std::path::Components::include_cur_dir::hfba628b03907882c 0x14104 [CODE:--x] jmp 0x14160
+sym.std::path::Components::include_cur_dir::hfba628b03907882c 0x14123 [CODE:--x] jmp 0x14160
+EOF
+RUN
+
+NAME=af takes a prelude inside a sized OBJECT symbol at the entry as a tail call
+FILE=malloc://0x48370
+CMDS=<<EOF
+wff bins/elf/analysis/rust_full
+wx 01 @ 0x38c6c
+obf
+af @ 0x14080
+afl
+EOF
+EXPECT=<<EOF
+0x00014160    1     11 fcn.00014160
+0x00014080   21    224 obj.std::path::Components::include_cur_dir::hfba628b03907882c
 EOF
 RUN

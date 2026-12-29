@@ -2111,8 +2111,8 @@ e asm.syntax=att
 ao 1~esil:
 EOF
 EXPECT=<<EOF
-esil: rcx,[4],edi,^,edi,=,edi,rcx,[4],^,rcx,=[4],rcx,[4],edi,^,edi,=,edi,rdi,=
-esil: rcx,[4],edi,^,edi,=,edi,rcx,[4],^,rcx,=[4],rcx,[4],edi,^,edi,=,edi,rdi,=
+esil: rcx,[4],edi,rcx,=[4],edi,=,edi,rdi,=
+esil: rcx,[4],edi,rcx,=[4],edi,=,edi,rdi,=
 esil: rsi,[4],rdi,=[4],df,?{,4,rsi,-=,4,rdi,-=,},df,!,?{,4,rsi,+=,4,rdi,+=,}
 esil: rsi,[4],rdi,=[4],df,?{,4,rsi,-=,4,rdi,-=,},df,!,?{,4,rsi,+=,4,rdi,+=,}
 esil: 32,5,~,32,eax,~,*,DUP,ecx,=,32,ecx,~,-,!,!,DUP,cf,:=,of,:=,ecx,rcx,=
@@ -2125,6 +2125,38 @@ esil: 18446744073709551531,eax,==,$z,zf,:=,32,$b,cf,:=,$p,pf,:=,31,$s,sf,:=,1844
 esil: 18446744073709551531,eax,==,$z,zf,:=,32,$b,cf,:=,$p,pf,:=,31,$s,sf,:=,18446744073709551531,0x80000000,-,!,31,$o,^,of,:=,4,$b,af,:=
 esil: 8,rsp,-=,rbp,rsp,=[8],rsp,rbp,=,8,rsp,-=
 esil: 8,rsp,-=,rbp,rsp,=[8],rsp,rbp,=,8,rsp,-=
+EOF
+RUN
+
+NAME=xchg with memory when the address uses the same register
+FILE=malloc://0x200
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 488700874c0b04 @ 0
+wx 5000000000000000 @ 0x40
+wx 8877665544332211 @ 0x84
+aei
+aeim
+ar rax=0x40
+ar rbx=0x40
+ar rcx=0x40
+pi 2
+s 0
+aeip
+aes
+ar rax
+pv8 @ 0x40
+aes
+ar rcx
+pv8 @ 0x84
+EOF
+EXPECT=<<EOF
+xchg qword [rax], rax
+xchg dword [rbx + rcx + 4], ecx
+0x00000050
+0x0000000000000040
+0x55667788
+0x1122334400000040
 EOF
 RUN
 
@@ -3739,5 +3771,199 @@ EXPECT=<<EOF
 0x00009abc
 0x123412345678
 0x00000028
+EOF
+RUN
+
+NAME=stos and lods use the whole address above 4 GiB
+FILE=malloc://0x200
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+on malloc://0x100 0x7fff00001000
+wx aa66abab48abf3aaac66adad48ad
+aei
+ar rax=0x8877665544332211
+ar rdi=0x7fff00001000
+4aes
+ar rdi
+ar rcx=3
+aes
+ar rdi
+ar rcx
+p8 18 @ 0x7fff00001000
+ar rsi=0x7fff00001000
+ar rax=-1
+aes
+ar rax
+aes
+ar rax
+aes
+ar rax
+aes
+ar rax
+ar rsi
+EOF
+EXPECT=<<EOF
+0x7fff0000100f
+0x7fff00001012
+0x00000000
+111122112233441122334455667788111111
+0xffffffffffffff11
+0xffffffffffff2211
+0x44332211
+0x8877665544332211
+0x7fff0000100f
+EOF
+RUN
+
+NAME=repne scasb measures a string above 4 GiB
+FILE=malloc://0x200
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+on malloc://0x100 0x7fff00001000
+w hello world @ 0x7fff00001000
+wx 30c04883c9fff2ae48f7d148ffc9
+aei
+ar rax=0x41
+ar rdi=0x7fff00001000
+5aes
+ar rcx
+ar rdi
+EOF
+EXPECT=<<EOF
+0x0000000b
+0x7fff0000100c
+EOF
+RUN
+
+NAME=scas steps rdi by its width and direction
+FILE=malloc://0x200
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 1122334455667788 @ 0x100
+wx ae66afaf48af
+aei
+ar rax=0x8877665544332211
+ar rdi=0x100
+aes
+ar zf
+ar rdi
+ar rdi=0x100
+aes
+ar zf
+ar rdi
+ar df=1
+ar rdi=0x100
+aes
+ar zf
+ar rdi
+ar rdi=0x100
+aes
+ar zf
+ar rdi
+EOF
+EXPECT=<<EOF
+0x00000001
+0x00000101
+0x00000001
+0x00000102
+0x00000001
+0x000000fc
+0x00000001
+0x000000f8
+EOF
+RUN
+
+NAME=repeated scas and cmps stop on a hit, a miss or a zero count
+FILE=malloc://0x200
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 4141414241 @ 0x100
+wx 4343434243 @ 0x180
+wx f2aef3aef2aef2aef2a6
+aei
+ar rax=0x42
+ar rdi=0x100
+ar rcx=5
+?e repne hit
+aes
+ar rcx
+ar rdi
+ar rax=0x41
+ar rdi=0x100
+ar rcx=5
+?e repe stops at the first difference
+aes
+ar rcx
+ar rdi
+ar rax=0x43
+ar rdi=0x100
+ar rcx=5
+?e repne miss
+aes
+ar rcx
+ar rdi
+ar zf
+ar rdi=0x100
+ar zf=1
+?e zero count
+aes
+ar rcx
+ar rdi
+ar zf
+ar rsi=0x100
+ar rdi=0x180
+ar rcx=5
+?e repne cmpsb
+aes
+ar rcx
+ar rsi
+ar rdi
+EOF
+EXPECT=<<EOF
+repne hit
+0x00000001
+0x00000104
+repe stops at the first difference
+0x00000001
+0x00000104
+repne miss
+0x00000000
+0x00000105
+0x00000000
+zero count
+0x00000000
+0x00000100
+0x00000001
+repne cmpsb
+0x00000001
+0x00000104
+0x00000184
+EOF
+RUN
+
+NAME=lahf and sahf copy the flags to and from ah
+FILE=malloc://64
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 9f9e
+aei
+ar rax=0x1122334455667788
+ar eflags=0x8d5
+aes
+ar rax
+ar rax=0x112233445566ff88
+ar eflags=0xc00
+aes
+ar eflags
+ar rax=0
+s 1
+aeip
+aes
+ar eflags
+EOF
+EXPECT=<<EOF
+0x112233445566d788
+0x00000cd5
+0x00000c00
 EOF
 RUN

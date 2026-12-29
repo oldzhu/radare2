@@ -97,7 +97,11 @@ static int stack_slot_size(const cs_insn *insn, int bits) {
 		if (insn->id == X86_INS_RET || insn->id == X86_INS_RETFQ || insn->id == X86_INS_IRETQ) {
 			return 8;
 		}
-		if (insn->id == X86_INS_RETF || insn->id == X86_INS_IRET || insn->id == X86_INS_IRETD) {
+		const bool is_far = insn->id == X86_INS_LCALL || insn->id == X86_INS_LJMP;
+		if (is_far && (insn->detail->x86.rex & 8)) {
+			return 8;
+		}
+		if (is_far || insn->id == X86_INS_RETF || insn->id == X86_INS_IRET || insn->id == X86_INS_IRETD) {
 			bits = 32;
 		}
 	}
@@ -105,6 +109,17 @@ static int stack_slot_size(const cs_insn *insn, int bits) {
 		return bits == 16? 4: 2;
 	}
 	return bits / 8;
+}
+
+// Capstone 5 mixes up the ids and pointer sizes of the indirect far forms.
+static void fix_far_mem(cs_insn *insn, int bits) {
+	const cs_x86 *x = &insn->detail->x86;
+	const int reg = (x->modrm >> 3) & 7;
+	if (x->opcode[0] != 0xff || (reg != 3 && reg != 5) || !ISMEM (0)) {
+		return;
+	}
+	insn->id = reg == 3? X86_INS_LCALL: X86_INS_LJMP;
+	INSOP (0).size = stack_slot_size (insn, bits) + 2;
 }
 
 // TODO: get rid of this unnecessary wrapper
@@ -673,7 +688,6 @@ static void anop_esil(RArchSession *as, RAnalOp *op, ut64 addr, const ut8 *buf, 
 	int rs = bits / 8;
 	const char *pc = pc_reg (bits);
 	const char *sp = sp_reg (bits);
-	const char *si = bits == 16? "si": bits == 32? "esi": "rsi";
 	struct Getarg gop = {
 		.handle = handle,
 		.insn = insn,
@@ -1162,36 +1176,31 @@ static void anop_esil(RArchSession *as, RAnalOp *op, ut64 addr, const ut8 *buf, 
 	}
 		break;
 	case X86_INS_STOSB:
-		if (bits < 32) {
-			r_strbuf_append (&op->esil, "al,di,=[1],df,?{,1,di,-=,},df,!,?{,1,di,+=,}");
-		} else {
-			r_strbuf_append (&op->esil, "al,edi,=[1],df,?{,1,edi,-=,},df,!,?{,1,edi,+=,}");
-		}
-		break;
 	case X86_INS_STOSW:
-		if (bits < 32) {
-			r_strbuf_append (&op->esil, "ax,di,=[2],df,?{,2,di,-=,},df,!,?{,2,di,+=,}");
-		} else {
-			r_strbuf_append (&op->esil, "ax,edi,=[2],df,?{,2,edi,-=,},df,!,?{,2,edi,+=,}");
-		}
-		break;
 	case X86_INS_STOSD:
-			r_strbuf_append (&op->esil, "eax,edi,=[4],df,?{,4,edi,-=,},df,!,?{,4,edi,+=,}");
-		break;
 	case X86_INS_STOSQ:
-			r_strbuf_append (&op->esil, "rax,rdi,=[8],df,?{,8,edi,-=,},df,!,?{,8,edi,+=,}");
+		{
+			const int width = INSOP (0).size;
+			const char *rdst = cs_reg_name (handle, INSOP (0).mem.base);
+			// at&t syntax does not list the accumulator as an operand
+			const char *acc, *dummy;
+			muldiv_regs (width, &acc, &dummy);
+			esilprintf (op, "%s,%s,=[%d],df,?{,%d,%s,-=,},df,!,?{,%d,%s,+=,}",
+				acc, rdst, width, width, rdst, width, rdst);
+		}
 		break;
 	case X86_INS_LODSB:
-			r_strbuf_appendf (&op->esil, "%s,[1],al,=,df,?{,1,%s,-=,},df,!,?{,1,%s,+=,}", si, si, si);
-		break;
 	case X86_INS_LODSW:
-			r_strbuf_appendf (&op->esil, "%s,[2],ax,=,df,?{,2,%s,-=,},df,!,?{,2,%s,+=,}", si, si, si);
-		break;
 	case X86_INS_LODSD:
-		r_strbuf_append (&op->esil, "esi,[4],eax,=,df,?{,4,esi,-=,},df,!,?{,4,esi,+=,}");
-		break;
 	case X86_INS_LODSQ:
-		r_strbuf_append (&op->esil, "rsi,[8],rax,=,df,?{,8,rsi,-=,},df,!,?{,8,rsi,+=,}");
+		{
+			const int width = INSOP (1).size;
+			const char *rsrc = cs_reg_name (handle, INSOP (1).mem.base);
+			// a 32-bit load clears the upper half of rax
+			const char *rdst = (bits == 64 && width == 4)? "rax": cs_reg_name (handle, INSOP (0).reg);
+			esilprintf (op, "%s,[%d],%s,=,df,?{,%d,%s,-=,},df,!,?{,%d,%s,+=,}",
+				rsrc, width, rdst, width, rsrc, width, rsrc);
+		}
 		break;
 	case X86_INS_PEXTRB:
 		r_strbuf_append (&op->esil, "TODO");
@@ -1500,7 +1509,14 @@ static void anop_esil(RArchSession *as, RAnalOp *op, ut64 addr, const ut8 *buf, 
 		}
 		break;
 	case X86_INS_SALC:
-		esilprintf (op, "$z,DUP,zf,=,al,=");
+		esilprintf (op, "0xff,cf,*,al,=");
+		break;
+	case X86_INS_LAHF:
+		// bit 1 is always set
+		esilprintf (op, "0xd5,eflags,&,2,|,ah,=");
+		break;
+	case X86_INS_SAHF:
+		esilprintf (op, "0xd5,ah,&,0xffffff2a,eflags,&,|,eflags,=");
 		break;
 	case X86_INS_SAR:
 	case X86_INS_SHR:
@@ -1617,6 +1633,10 @@ static void anop_esil(RArchSession *as, RAnalOp *op, ut64 addr, const ut8 *buf, 
 	case X86_INS_CMPSQ:
 	case X86_INS_CMPSB:
 	case X86_INS_CMPSS:
+	case X86_INS_SCASB:
+	case X86_INS_SCASW:
+	case X86_INS_SCASD:
+	case X86_INS_SCASQ:
 		repe = true;
 	case X86_INS_CMP:
 	case X86_INS_TEST:
@@ -1638,14 +1658,17 @@ static void anop_esil(RArchSession *as, RAnalOp *op, ut64 addr, const ut8 *buf, 
 					"%s,0x%"PFMT64x",-,!,%u,$o,^,of,:=,4,$b,af,:=",
 					src, dst, bitsize, bitsize - 1, src, (ut64)(1ULL << (bitsize - 1)), bitsize - 1);
 			} else {
-				char *rsrc = (char *)cs_reg_name (handle, INSOP(1).mem.base);
-				char *rdst = (char *)cs_reg_name (handle, INSOP(0).mem.base);
-				const int width = INSOP(0).size;
+				const char *rsrc = cs_reg_name (handle, INSOP (1).mem.base);
+				const int width = INSOP (0).size;
 				esilprintf (op,
 					"%s,%s,==,$z,zf,:=,%u,$b,cf,:=,$p,pf,:=,%u,$s,sf,:=,%s,0x%"PFMT64x","\
-					"-,!,%u,$o,^,of,:=,4,$b,af,:=,df,?{,%d,%s,-=,%d,%s,-=,}{,%d,%s,+=,%d,%s,+=,}",
+					"-,!,%u,$o,^,of,:=,4,$b,af,:=,df,?{,%d,%s,-=,}{,%d,%s,+=,}",
 					src, dst, bitsize, bitsize - 1, src, (ut64)(1ULL << (bitsize - 1)), bitsize - 1,
-					width, rsrc, width, rdst, width, rsrc, width, rdst);
+					width, rsrc, width, rsrc);
+				if (INSOP (0).type == X86_OP_MEM) {
+					const char *rdst = cs_reg_name (handle, INSOP (0).mem.base);
+					r_strbuf_appendf (&op->esil, ",df,?{,%d,%s,-=,}{,%d,%s,+=,}", width, rdst, width, rdst);
+				}
 			}
 			free (src);
 			free (dst);
@@ -1940,13 +1963,24 @@ static void anop_esil(RArchSession *as, RAnalOp *op, ut64 addr, const ut8 *buf, 
 		if (INSOPS == 2 && ISIMM (0) && ISIMM (1)) {
 			x86_far_call_esil (op, bits, stack_slot_size (insn, bits), INSOP (0).imm, INSOP (1).imm);
 		} else {
-			arg0 = getarg (&gop, 0, 0, NULL, NULL);
-			esilprintf (op, "%s,%d,%s,-=,%s,%s,=[%d],%s,=", arg0, rs, sp, pc, stack_addr (bits), rs, pc);
+			arg0 = getarg (&gop, 0, 2, NULL, NULL);
+			x86_far_call_mem_esil (op, bits, stack_slot_size (insn, bits), arg0);
 			free (arg0);
 		}
 		break;
-	case X86_INS_JMP:
 	case X86_INS_LJMP:
+		if (INSOPS == 2 && ISIMM (0) && ISIMM (1)) {
+			x86_far_jmp_esil (op, bits, INSOP (0).imm, INSOP (1).imm);
+			break;
+		}
+		if (ISMEM (0)) {
+			arg0 = getarg (&gop, 0, 2, NULL, NULL);
+			x86_far_jmp_mem_esil (op, bits, stack_slot_size (insn, bits), arg0);
+			free (arg0);
+			break;
+		}
+		// fallthrough
+	case X86_INS_JMP:
 		{
 			src = getarg (&gop, 0, 0, NULL, NULL);
 			esilprintf (op, "%s,%s,=", src, pc);
@@ -1955,18 +1989,7 @@ static void anop_esil(RArchSession *as, RAnalOp *op, ut64 addr, const ut8 *buf, 
 		// TODO: what if UJMP?
 		switch (INSOP(0).type) {
 		case X86_OP_IMM:
-			if (INSOP(1).type == X86_OP_IMM) {
-				ut64 seg = INSOP(0).imm;
-				ut64 off = INSOP(1).imm;
-				esilprintf (
-					op,
-					"0x%"PFMT64x",cs,=,"
-					"0x%"PFMT64x",%s,=",
-					seg, off, pc);
-			} else {
-				ut64 dst = INSOP(0).imm;
-				esilprintf (op, "0x%"PFMT64x",%s,=", dst, pc);
-			}
+			esilprintf (op, "0x%"PFMT64x",%s,=", (ut64)INSOP (0).imm, pc);
 			break;
 		case X86_OP_MEM:
 			if (INSOP(0).mem.base == X86_REG_RIP) {
@@ -2546,13 +2569,8 @@ static void anop_esil(RArchSession *as, RAnalOp *op, ut64 addr, const ut8 *buf, 
 				esilprintf (op, ",");
 			} else if (INSOP(0).type == X86_OP_MEM) {
 				dst2 = getarg (&gop, 0, 1, NULL, NULL);
-				esilprintf (op,
-					"%s,%s,^,%s,=,"
-					"%s,%s,^,%s,"
-					"%s,%s,^,%s,=",
-					dst, src, src,	// x = x ^ y
-					src, dst, dst2,	// y = y ^ x
-					dst, src, src); // x = x ^ y
+				// the address may use src, so write it last
+				esilprintf (op, "%s,%s,%s,%s,=", dst, src, dst2, src);
 				free (dst2);
 			} else {
 				esilprintf (op,
@@ -3031,7 +3049,7 @@ static void anop_esil(RArchSession *as, RAnalOp *op, ut64 addr, const ut8 *buf, 
 	}
 	// Intel MPX changes the REPNE prefix to mean BND for jmps, etc
 	// its barely used anymore so the best thing to do is ignore
-	if (op->prefix & R_ANAL_OP_PREFIX_REPNE && (op->type == R_ANAL_OP_TYPE_MOV || op->type == R_ANAL_OP_TYPE_STORE)) {
+	if (op->prefix & R_ANAL_OP_PREFIX_REPNE && (repe || op->type == R_ANAL_OP_TYPE_MOV || op->type == R_ANAL_OP_TYPE_STORE)) {
 		r_strbuf_prepend (&op->esil, ",!,?{,BREAK,},");
 		r_strbuf_prepend (&op->esil, counter);
 		r_strbuf_appendf (&op->esil, ",%s,--=,zf,?{,BREAK,},0,GOTO", counter);
@@ -3130,7 +3148,7 @@ static void set_access_info(RArchSession *as, RAnalOp *op, csh handle, cs_insn *
 	case X86_INS_CALL:
 	case X86_INS_LCALL:
 		if (insn->id == X86_INS_LCALL) {
-			regsz *= 2; // far calls push both the code segment and return offset
+			regsz = 2 * stack_slot_size (insn, as->config->bits); // far calls push both the code segment and return offset
 		}
 		r_list_append (ret, newvalue (R_ANAL_VAL_MEM, R_PERM_W, cs_reg_name (handle, sp), -regsz, regsz));
 		break;
@@ -3975,6 +3993,10 @@ static void anop(RArchSession *a, RAnalOp *op, ut64 addr, const ut8 *buf, int le
 	case X86_INS_CMPSQ:
 	case X86_INS_CMPSB:
 	case X86_INS_CMPSS:
+	case X86_INS_SCASB:
+	case X86_INS_SCASW:
+	case X86_INS_SCASD:
+	case X86_INS_SCASQ:
 		op->type = R_ANAL_OP_TYPE_CMP;
 		inscmp (op, addr, insn, regsz);
 		break;
@@ -4684,6 +4706,9 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 		memcpy (padded, buf, len);
 		ok = r2cs_disasm_iter (handle, padded, len + 2, addr, &csi) && insn->id == X86_INS_RET
 			&& insn->detail->x86.encoding.imm_offset + 2 <= len;
+	}
+	if (ok) {
+		fix_far_mem (insn, as->config->bits);
 	}
 	//XXX: capstone lcall seg:off workaround, remove when capstone will be fixed
 	if (ok && mode == CS_MODE_16 && r_str_startswith (insn->mnemonic, "lcall")) {

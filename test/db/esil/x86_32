@@ -2497,8 +2497,8 @@ e asm.syntax=att
 ao 1~esil:
 EOF
 EXPECT=<<EOF
-esil: ecx,[4],edi,^,edi,=,edi,ecx,[4],^,ecx,=[4],ecx,[4],edi,^,edi,=
-esil: ecx,[4],edi,^,edi,=,edi,ecx,[4],^,ecx,=[4],ecx,[4],edi,^,edi,=
+esil: ecx,[4],edi,ecx,=[4],edi,=
+esil: ecx,[4],edi,ecx,=[4],edi,=
 esil: esi,[4],edi,=[4],df,?{,4,esi,-=,4,edi,-=,},df,!,?{,4,esi,+=,4,edi,+=,}
 esil: esi,[4],edi,=[4],df,?{,4,esi,-=,4,edi,-=,},df,!,?{,4,esi,+=,4,edi,+=,}
 esil: 32,5,~,32,eax,~,*,DUP,ecx,=,32,ecx,~,-,!,!,DUP,cf,:=,of,:=
@@ -2768,5 +2768,76 @@ ar al
 EOF
 EXPECT=<<EOF
 0x00000042
+EOF
+RUN
+
+NAME=repne scasb measures a string x86-32
+FILE=malloc://0x200
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+w hello @ 0x100
+wx 30c083c9fff2aef7d149
+aei
+ar edi=0x100
+5aes
+ar ecx
+ar edi
+EOF
+EXPECT=<<EOF
+0x00000005
+0x00000106
+EOF
+RUN
+
+NAME=att string store, load and scan use the accumulator
+FILE=malloc://0x200
+ARGS=-a x86 -b 32 -e asm.syntax=att
+CMDS=<<EOF
+wx abadaf
+aei
+ar eax=0x44332211
+ar edi=0x100
+ar esi=0x100
+aes
+p8 4 @ 0x100
+ar edi
+ar eax=0
+aes
+ar eax
+ar esi
+ar edi=0x100
+aes
+ar zf
+ar edi
+EOF
+EXPECT=<<EOF
+11223344
+0x00000104
+0x44332211
+0x00000104
+0x00000001
+0x00000104
+EOF
+RUN
+
+NAME=salc sets al from the carry flag
+FILE=malloc://64
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx d6d6
+aei
+ar eax=0x11223344
+ar eflags=1
+aes
+ar eax
+ar eflags=0x40
+aes
+ar eax
+ar eflags
+EOF
+EXPECT=<<EOF
+0x112233ff
+0x11223300
+0x00000040
 EOF
 RUN
