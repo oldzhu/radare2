@@ -433,10 +433,16 @@ static void opex(RStrBuf *buf, csh handle, cs_insn *insn) {
 				break;
 			}
 			break;
-		case ARM_OP_SYSREG:
+		case ARM_OP_SYSREG: {
+			// arm_sysreg IDs are not arm_reg IDs. Keep Capstone's spelling, including field masks.
+			char operands[sizeof (insn->op_str)];
+			r_str_ncpy (operands, insn->op_str, sizeof (operands));
+			const int count = r_str_split (operands, ',');
+			const char *name = i < count? r_str_word_get0 (operands, i): "";
 			pj_ks (pj, "type", "sysreg");
-			pj_ks (pj, "value", r_str_get_fail (cs_reg_name (handle, op->reg), ""));
+			pj_ks (pj, "value", r_str_trim_head_ro (name));
 			break;
+		}
 		default:
 			pj_ks (pj, "type", "invalid");
 			break;
@@ -5712,6 +5718,13 @@ jmp $$ + 4 + ( [delta] * 2 )
 			op->family = R_ANAL_OP_FAMILY_FPU;
 		}
 		break;
+	case ARM_INS_VCVT:
+	case ARM_INS_VCVTR:
+		op->type = R_ANAL_OP_TYPE_CAST;
+		if (op->family != R_ANAL_OP_FAMILY_VEC) {
+			op->family = R_ANAL_OP_FAMILY_FPU;
+		}
+		break;
 	case ARM_INS_VCMPE:
 		op->type = R_ANAL_OP_TYPE_CMP;
 		op->family = R_ANAL_OP_FAMILY_FPU;
@@ -5852,7 +5865,8 @@ jmp $$ + 4 + ( [delta] * 2 )
 	case ARM_INS_SDIV:
 	case ARM_INS_UDIV:
 		op->cycles = 4;
-		/* fall-thru */
+		op->type = R_ANAL_OP_TYPE_DIV;
+		break;
 	case ARM_INS_VDIV:
 		op->family = R_ANAL_OP_FAMILY_FPU;
 		op->type = R_ANAL_OP_TYPE_DIV;
@@ -5904,6 +5918,10 @@ jmp $$ + 4 + ( [delta] * 2 )
 		op->type = R_ANAL_OP_TYPE_MOV;
 		break;
 	case ARM_INS_VMOV:
+#if CS_API_MAJOR == 5
+	case ARM_INS_FCONSTS:
+	case ARM_INS_FCONSTD:
+#endif
 		op->type = R_ANAL_OP_TYPE_MOV;
 		op->family = R_ANAL_OP_FAMILY_FPU;
 		op->cycles = 2;
@@ -6069,6 +6087,11 @@ jmp $$ + 4 + ( [delta] * 2 )
 			}
 		} else {
 			sp_writeback32 (op, insn);
+			// Capstone can decode a single-register pop {pc} as ldr pc, [sp], #4.
+			if (insn->id == ARM_INS_LDR && REGID (0) == ARM_REG_PC
+					&& ISPOSTINDEX32 () && op->stackptr == -4) {
+				op->type = op->cond == R_ANAL_CONDTYPE_AL? R_ANAL_OP_TYPE_RET: R_ANAL_OP_TYPE_CRET;
+			}
 		}
 		break;
 	case ARM_INS_MRS:

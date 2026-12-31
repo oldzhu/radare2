@@ -1,3 +1,38 @@
+NAME=Thumb SDIV and UDIV use the CPU family and VDIV uses the FPU
+FILE=malloc://16
+ARGS=-a arm -b 16
+CMDS=<<EOF
+wx 91fbf2f0b1fbf2f080ee810a
+ao 3~type,family
+EOF
+EXPECT=<<EOF
+type: div
+family: cpu
+type: div
+family: cpu
+type: div
+family: fpu
+EOF
+RUN
+
+NAME=Thumb single-register PC pop and non-returning addressing modes
+FILE=malloc://32
+ARGS=-a arm -b 16
+CMDS=<<EOF
+wx 5df804fb5df804ff5df804f950f804fb
+ao 4~type,stackptr
+EOF
+EXPECT=<<EOF
+type: ret
+stackptr: -4
+type: mjmp
+stackptr: -4
+type: mjmp
+stackptr: 4
+type: mjmp
+EOF
+RUN
+
 NAME=Thumb arguments read only by compare branches
 FILE=malloc://16
 ARGS=-a arm -b 16
@@ -1829,5 +1864,57 @@ cret
 ucjmp
 ret
 num-bbs: 3
+EOF
+RUN
+
+NAME=Thumb system registers in MRS and MSR operand details
+FILE=malloc://32
+ARGS=-a arm -b 16 -e asm.cpu=cortex
+CMDS=<<EOF
+wx eff30583eff3108484f31088
+aoj 3~{[0].opex}
+aoj 3~{[1].opex}
+aoj 3~{[2].opex}
+EOF
+EXPECT=<<EOF
+{"operands":[{"type":"reg","value":"r3"},{"type":"sysreg","value":"ipsr"}]}
+{"operands":[{"type":"reg","value":"r4"},{"type":"sysreg","value":"primask"}]}
+{"operands":[{"type":"sysreg","value":"primask"},{"type":"reg","value":"r4"}]}
+EOF
+RUN
+
+NAME=Thumb tail jump respects wildcard and fixed prelude bits
+FILE=malloc://128
+ARGS=-a arm -b 16
+CMDS=<<END
+wx 02e0
+wx 38b538bd @8
+wx 02e0 @32
+wx 39b538bd @40
+af
+af @32
+afl
+END
+EXPECT=<<END
+0x00000008    1      4 fcn.00000008
+0x00000000    1      2 fcn.00000000
+0x00000020    2      6 fcn.00000020
+END
+RUN
+
+NAME=Thumb immediate VFP moves have the same operation family as register moves
+FILE=malloc://32
+ARGS=-a arm -b 16
+CMDS=<<EOF
+wx b7ee001ab7ee001bb0ee480a
+ao 3~type:,family:
+EOF
+EXPECT=<<EOF
+type: mov
+family: fpu
+type: mov
+family: fpu
+type: mov
+family: fpu
 EOF
 RUN

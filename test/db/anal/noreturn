@@ -185,11 +185,16 @@ af @ 0x10
 fN sym.quick_exit Widget::quick_exit()
 af @ 0x20
 ?v $FS @@=0 0x10 0x20
+afsj @ 0x200~{noreturn}
+afi @ 0x200~^noreturn[1]
+afs* @ 0x200~tn
 EOF
 EXPECT=<<EOF
 0x6
 0x6
 0x6
+false
+false
 EOF
 RUN
 
@@ -227,6 +232,97 @@ afi @ sym.imp.exit~^noreturn[1]
 EOF
 EXPECT=<<EOF
 true
+EOF
+RUN
+
+NAME=a flag alone stops the first caller until the noreturn name is dropped
+FILE=malloc://32
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx e80b000000c3
+wx e805000000c3 @ 6
+wx c3 @ 0x10
+f vendor.exit @ 0x10
+af
+?v $FS
+tn- exit
+af @ 6
+?v $FS @ 6
+EOF
+EXPECT=<<EOF
+0x5
+0x6
+EOF
+RUN
+
+NAME=anal.noret.refs stops at a jump cycle and recognizes a flagged target
+FILE=malloc://64
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx eb0e @ 0x10
+wx ebee @ 0x20
+af+ 0x10 forward
+afb+ 0x10 0x10 2 0x20
+e anal.noret.refs=true
+afsj @ 0x10~{noreturn}
+f sym.imp.exit @ 0x20
+afsj @ 0x10~{noreturn}
+EOF
+EXPECT=<<EOF
+false
+true
+EOF
+RUN
+
+NAME=Conditional calls keep their fallthrough during af and noreturn propagation
+FILE=malloc://64
+ARGS=-a i8080 -b 16
+CMDS=<<EOF
+wx cd1000c9 @ 4
+wx c42000c9cd2000c9 @ 0x10
+wx 3c76 @ 0x20
+af @ 4
+af @ 0x14
+tn 0x20
+e anal.noret.refs=true
+afsj @ 0x10~{noreturn}
+afsj @ 0x14~{noreturn}
+aanr
+?v $FS @@=4 0x10 0x14
+wx c42000c9cd2000c9 @ 0x28
+af @ 0x28
+af @ 0x2c
+?v $FS @@=0x28 0x2c
+axf @ 0x28~CALL[1]
+EOF
+EXPECT=<<EOF
+false
+true
+0x4
+0x4
+0x3
+0x4
+0x3
+0x20
+EOF
+RUN
+
+NAME=afbr includes a branch to exit but skips a branch to puts
+FILE=malloc://32
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 750e780ec3
+wx c390c3 @ 0x10
+f sym.imp.exit @ 0x10
+f sym.imp.puts @ 0x12
+af @ 0x10
+af @ 0x12
+af
+afbr
+EOF
+EXPECT=<<EOF
+0x00000000
+0x00000004
 EOF
 RUN
 

@@ -233,3 +233,163 @@ EXPECT=<<EOF
                                                                        ; int printf("%d %d", 42)
 EOF
 RUN
+
+NAME=Memory character searches preserve the input qualifier and bound
+FILE=malloc://32
+CMDS=<<EOF
+tfc memchr
+tfc memrchr
+tfc rawmemchr
+EOF
+EXPECT=<<EOF
+void * memchr (const void * s, int c, size_t n);
+void * memrchr (const void * s, int c, size_t n);
+void * rawmemchr (const void * s, int c);
+EOF
+RUN
+
+NAME=memmem uses size_t for both lengths
+FILE=malloc://32
+CMDS=tfc memmem
+EXPECT=<<EOF
+void * memmem (const void * big, size_t big_len, const void * little, size_t little_len);
+EOF
+RUN
+
+NAME=GNU diagnostics take printf arguments after the format string
+FILE=malloc://32
+CMDS=<<EOF
+tfc error
+tfc error_at_line
+EOF
+EXPECT=<<EOF
+void error (int status, int errnum, const char * format, ...);
+void error_at_line (int status, int errnum, const char * fname, unsigned int lineno, const char * format, ...);
+EOF
+RUN
+
+NAME=GNU unlocked stream operations and stdio slow paths
+FILE=malloc://32
+CMDS=<<EOF
+tfc fputs_unlocked
+tfc fread_unlocked
+tfc getchar_unlocked
+tfc __overflow
+tfc __uflow
+EOF
+EXPECT=<<EOF
+int fputs_unlocked (const char * s, FILE * stream);
+size_t fread_unlocked (void * ptr, size_t size, size_t nmemb, FILE * stream);
+int getchar_unlocked ();
+int __overflow (FILE * stream, int c);
+int __uflow (FILE * stream);
+EOF
+RUN
+
+NAME=File status calls take a typed output buffer
+FILE=malloc://32
+ARGS=-a x86 -b 64 -k linux
+CMDS=<<EOF
+tfc stat
+tfc fstat
+tfc lstat
+tfc stat64
+tfc fstat64
+tfc lstat64
+EOF
+EXPECT=<<EOF
+int stat (const char * path, struct stat * buf);
+int fstat (int fildes, struct stat * buf);
+int lstat (const char * path, struct stat * buf);
+int stat64 (const char * path, struct stat64 * buf);
+int fstat64 (int fildes, struct stat64 * buf);
+int lstat64 (const char * path, struct stat64 * buf);
+EOF
+RUN
+
+NAME=Linux amd64 stat layouts coexist with the function names
+FILE=bins/elf/hello_world
+CMDS=<<EOF
+tk stat
+tk struct.stat.st_uid
+tk struct.stat64.st_size
+tk struct.timespec.tv_nsec
+tk struct.stat.__glibc_reserved
+EOF
+EXPECT=<<EOF
+func
+uint32_t,28,0
+int64_t,48,0
+int64_t,8,0
+int64_t,120,3
+EOF
+RUN
+
+NAME=Linux i386 does not inherit the amd64 stat layout
+FILE=bins/elf/hello_world32
+CMDS=<<EOF
+tk stat
+tk struct.stat.st_uid
+tk struct.stat64.st_size
+EOF
+EXPECT=<<EOF
+func
+EOF
+RUN
+
+NAME=Linux pthread mutex operations take pointer arguments
+FILE=bins/elf/hello_world
+CMDS=<<EOF
+tfc pthread_mutex_init
+tfc pthread_mutex_destroy
+tfc pthread_mutex_lock
+tfc pthread_mutex_trylock
+tfc pthread_mutex_unlock
+EOF
+EXPECT=<<EOF
+int pthread_mutex_init (pthread_mutex_t * mutex, const pthread_mutexattr_t * attr);
+int pthread_mutex_destroy (pthread_mutex_t * mutex);
+int pthread_mutex_lock (pthread_mutex_t * mutex);
+int pthread_mutex_trylock (pthread_mutex_t * mutex);
+int pthread_mutex_unlock (pthread_mutex_t * mutex);
+EOF
+RUN
+
+NAME=Linux amd64 libnetlink handle and callbacks
+FILE=bins/elf/hello_world
+CMDS=<<EOF
+tfc rtnl_open
+tfc rtnl_close
+tfc rtnl_listen
+tfc rtnl_dump_filter_nc
+tss sockaddr_nl
+tss nlmsghdr
+tss rtnl_handle
+tk struct.rtnl_handle.peer
+tk struct.rtnl_handle.dump_fp
+EOF
+EXPECT=<<EOF
+int rtnl_open (struct rtnl_handle * rth, unsigned int subscriptions);
+void rtnl_close (struct rtnl_handle * rth);
+int rtnl_listen (struct rtnl_handle * rth, rtnl_listen_filter_t handler, void * arg);
+int rtnl_dump_filter_nc (struct rtnl_handle * rth, rtnl_filter_t filter, void * arg, uint16_t nc_flags);
+12
+16
+56
+struct sockaddr_nl,16,0
+FILE *,40,0
+EOF
+RUN
+
+NAME=Linux i386 netlink messages do not imply an LP64 handle
+FILE=bins/elf/hello_world32
+CMDS=<<EOF
+tss sockaddr_nl
+tss nlmsghdr
+tk struct.rtnl_handle.dump_fp
+EOF
+EXPECT=<<EOF
+12
+16
+EOF
+RUN

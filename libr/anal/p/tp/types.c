@@ -150,7 +150,7 @@ static const char *tp_expand_int(const char *t) {
 }
 
 // canonical spelling as the retype applies it; NULL when a prefix form cannot attach to the var's current type
-static char *tp_built_type(RAnalVar *var, const char *vname, const char *type, int ref, bool pfx) {
+static char *tp_built_type(RAnal *anal, RAnalVar *var, const char *vname, const char *type, int ref, bool pfx) {
 	bool is_ptr = (vname && *vname == '*');
 	const char *tmp = strstr (tp_expand_int (var->type), "int");
 	RStrBuf sb;
@@ -206,9 +206,18 @@ static char *tp_built_type(RAnalVar *var, const char *vname, const char *type, i
 	// loses the pointee and, on a 64-bit target, half of the variable's width.
 	char *tmp1 = r_strbuf_get (&sb);
 	if (tmp1 && !strchr (tmp1, '*')) {
-		if (r_str_startswith (tmp1, "unsigned long long")) {
+		if (!strcmp (tmp1, "unsigned long long") || !strcmp (tmp1, "unsigned long long int")) {
 			r_strbuf_set (&sb, "uint64_t");
-		} else if (r_str_startswith (tmp1, "unsigned")) {
+		} else if (!strcmp (tmp1, "unsigned long") || !strcmp (tmp1, "unsigned long int")) {
+			const ut64 bits = r_anal_type_bitsize (anal, "long");
+			if (bits == 32 || bits == 64) {
+				r_strbuf_set (&sb, bits == 64? "uint64_t": "uint32_t");
+			}
+		} else if (!strcmp (tmp1, "unsigned short") || !strcmp (tmp1, "unsigned short int")) {
+			r_strbuf_set (&sb, "uint16_t");
+		} else if (!strcmp (tmp1, "unsigned char")) {
+			r_strbuf_set (&sb, "uint8_t");
+		} else if (!strcmp (tmp1, "unsigned") || !strcmp (tmp1, "unsigned int")) {
 			r_strbuf_set (&sb, "uint32_t");
 		} else if (!strcmp (tmp1, "int")) {
 			r_strbuf_set (&sb, "int32_t");
@@ -251,7 +260,7 @@ static void tp_fact_apply(RAnal *anal, TPVarFact *fact, RAnalVar *var, char *new
 static void tp_fact_retype(TPState *tps, ut64 baddr, TPVarFact *fact, RAnalVar *var,
 		const char *vname, const char *type, int ref, bool pfx) {
 	RAnal *anal = tps->anal;
-	char *cand = tp_built_type (var, vname, type, ref, pfx);
+	char *cand = tp_built_type (anal, var, vname, type, ref, pfx);
 	if (!cand) {
 		// a prefix that cannot attach to the current spelling keeps the incumbent, like before the lattice
 		return;
@@ -383,7 +392,7 @@ static void var_retype_impl(RAnal *anal, TPState *tps, ut64 baddr, RAnalVar *var
 		// type is already propagated; only "void *" => "char *" stays possible
 		return;
 	}
-	char *nt = tp_built_type (var, vname, type, ref, pfx);
+	char *nt = tp_built_type (anal, var, vname, type, ref, pfx);
 	if (!nt) {
 		return;
 	}
@@ -1157,13 +1166,28 @@ bool tp_op_loads_value(TypeTrace *tt, RAnalOp *op, ut32 j) {
 }
 
 // Some architectures form &local with an add/sub immediate from SP or BP.
-static bool tp_stack_address(RAnalVar *var, RAnalOp *op) {
+static bool tp_stack_address(RAnal *anal, RAnalVar *var, RAnalOp *op, const char *type) {
 	const ut32 kind = op->type & R_ANAL_OP_TYPE_MASK;
-	if ((kind != R_ANAL_OP_TYPE_ADD && kind != R_ANAL_OP_TYPE_SUB) || var->isarg
-			|| (var->kind != R_ANAL_VAR_KIND_SPV && var->kind != R_ANAL_VAR_KIND_BPV)) {
+	if (var->isarg || (var->kind != R_ANAL_VAR_KIND_SPV && var->kind != R_ANAL_VAR_KIND_BPV)) {
 		return false;
 	}
 	const RArchValue *base = RVecRArchValue_at (&op->srcs, 0);
+	if (kind == R_ANAL_OP_TYPE_LEA) {
+		// A copied record address still denotes the object. A scalar
+		// pointer may instead describe an array of unknown extent.
+		if (op->ireg || !base || !base->reg || base->regdelta) {
+			return false;
+		}
+		RAnalBaseType *bt = tp_resolve_ptr_base (anal, type);
+		if (!bt) {
+			return false;
+		}
+		r_anal_base_type_free (bt);
+		return true;
+	}
+	if (kind != R_ANAL_OP_TYPE_ADD && kind != R_ANAL_OP_TYPE_SUB) {
+		return false;
+	}
 	const RArchValue *disp = RVecRArchValue_at (&op->srcs, 1);
 	return base && base->reg && !base->memref && disp && disp->type == R_ANAL_VAL_IMM;
 }
@@ -1175,7 +1199,7 @@ void tp_apply_arg_type(TPState *tps, ut64 baddr, int j, RAnalVar *var, RAnalOp *
 	if (!tps->cfg_fields || !chain->len) {
 		int var_memref = var->isarg? 0: memref;
 		int callee_ref = memref;
-		const bool stack_address = tp_stack_address (var, op);
+		const bool stack_address = tp_stack_address (tps->anal, var, op, type);
 		if (lea_adjust || stack_address) {
 			const bool regvar = var->kind == R_ANAL_VAR_KIND_REG;
 			// the copy chain counted its loads into memref, the hit op's own load is not in it yet

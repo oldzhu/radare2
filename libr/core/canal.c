@@ -7,6 +7,7 @@
 #include <r_hash.h>
 #include "cbin.h"
 #include "refsearch.h"
+#include "../anal/signature_priv.h"
 #include <r_vec.h>
 #include <sdb/ht_uu.h>
 
@@ -2930,7 +2931,7 @@ R_API char *r_core_anal_fcn_name(RCore *core, RAnalFunction *fcn) {
 static char *fcn_attrs_tostring(RAnalFunction *fcn) {
 	r_anal_function_islineal (fcn);
 	r_anal_function_count_refs (fcn, R_ANAL_REF_TYPE_CALL);
-	return r_anal_function_attrs_tostring (fcn->attrs, false);
+	return r_anal_function_attrs_tostring (function_effective_attrs (fcn), false);
 }
 
 #define FCN_LIST_VERBOSE_ENTRY "%s0x%0*"PFMT64x" %4"PFMT64d" %5d %5d %5d %4d 0x%0*"PFMT64x" %5"PFMT64d" 0x%0*"PFMT64x" %5"PFMT64u" %4d %6d %4"PFMT64u" %5d %-5s %s%s%s%s\n"
@@ -3551,8 +3552,8 @@ static int fcn_print_json(RCore *core, RAnalFunction *fcn, bool dorefs, bool det
 		RVecAnalRef_free (xrefs);
 	}
 
+	ut32 attrs = function_effective_attrs (fcn);
 	if (detail) {
-		ut64 attrs = fcn->attrs;
 		R_MASK_SET (attrs, R_ANAL_FCN_ATTR_RECURSIVE, recursive);
 		pj_ka (pj, "attr");
 		const RAnalFcnAttrInfo *ai;
@@ -3564,9 +3565,9 @@ static int fcn_print_json(RCore *core, RAnalFunction *fcn, bool dorefs, bool det
 		}
 		pj_end (pj);
 	} else {
-		char *attrs = r_anal_function_attrs_tostring (fcn->attrs, false);
-		pj_ks (pj, "attrs", attrs);
-		free (attrs);
+		char *letters = r_anal_function_attrs_tostring (attrs, false);
+		pj_ks (pj, "attrs", letters);
+		free (letters);
 	}
 	pj_ki (pj, "indegree", indegree);
 	pj_ki (pj, "outdegree", outdegree);
@@ -3883,7 +3884,7 @@ static int fcn_print_legacy(RCore *core, RAnalFunction *fcn, bool dorefs) {
 	if (fcn->origin) {
 		r_cons_printf (cons, "\norigin: %s", r_anal_function_origin_name (fcn->origin));
 	}
-	r_cons_printf (cons, "\nnoreturn: %s", r_str_bool (fcn->attrs & R_ANAL_FCN_ATTR_NORETURN));
+	r_cons_printf (cons, "\nnoreturn: %s", r_str_bool (function_noreturn (fcn, NULL)));
 	r_cons_printf (cons, "\nrecursive: %s", r_str_bool (fcn->attrs & R_ANAL_FCN_ATTR_RECURSIVE));
 	r_cons_printf (cons, "\nin-degree: %d", indegree);
 	r_cons_printf (cons, "\nout-degree: %d", outdegree);
@@ -6690,7 +6691,7 @@ R_API void r_core_anal_propagate_noreturn(RCore *core, ut64 addr) {
 	RListIter *iter;
 	RAnalFunction *f;
 	r_list_foreach (core->anal->fcns, iter, f) {
-		if (f->attrs & R_ANAL_FCN_ATTR_NORETURN) {
+		if (function_noreturn (f, NULL)) {
 			ut64 *n = ut64_new (f->addr);
 			r_list_append (todo, n);
 		}
@@ -6710,9 +6711,16 @@ R_API void r_core_anal_propagate_noreturn(RCore *core, ut64 addr) {
 				if (r_cons_is_breaked (core->cons)) {
 					break;
 				}
+				if (R_ANAL_REF_TYPE_MASK (xref->type) != R_ANAL_REF_TYPE_CALL) {
+					continue;
+				}
 				RAnalOp *xrefop = r_core_op_anal (core, xref->addr, R_ARCH_OP_MASK_ALL);
 				if (!xrefop) {
 					R_LOG_ERROR ("Cannot analyze opcode at 0x%08" PFMT64x, xref->addr);
+					continue;
+				}
+				if (xrefop->type & R_ANAL_OP_TYPE_COND) {
+					r_anal_op_free (xrefop);
 					continue;
 				}
 				ut64 call_addr = xref->addr;
@@ -6731,9 +6739,6 @@ R_API void r_core_anal_propagate_noreturn(RCore *core, ut64 addr) {
 					delay--;
 				}
 				if (delay > 0) {
-					continue;
-				}
-				if (R_ANAL_REF_TYPE_MASK (xref->type) != R_ANAL_REF_TYPE_CALL) {
 					continue;
 				}
 
@@ -6773,6 +6778,10 @@ R_API void r_core_anal_propagate_noreturn(RCore *core, ut64 addr) {
 
 				RListIter *fit;
 				r_list_foreach (block_fcns, fit, f) {
+					// A prior aaft may have cached arguments from the chopped path.
+					if (!request_fcn && sdb_const_getf (core->anal->sdb_types, NULL, "func.%s.args", f->name)) {
+						r_core_anal_update_args (core, f);
+					}
 					if (f->addr && !r_bitset_test (done, f->addr) && analyze_noreturn_function (core, f)) {
 						f->attrs |= R_ANAL_FCN_ATTR_NORETURN;
 						r_anal_noreturn_add (core->anal, NULL, f->addr);
